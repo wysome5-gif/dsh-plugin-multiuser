@@ -147,7 +147,8 @@ export interface DshToolEntry {
 }
 
 export interface DshAgentLike {
-  readonly sessionId: string;
+  readonly id?: string;
+  readonly sessionId?: string;
   readonly session?: {
     readonly id?: string;
     readonly meta?: Record<string, unknown>;

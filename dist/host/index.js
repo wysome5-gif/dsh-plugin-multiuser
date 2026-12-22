@@ -388,11 +388,24 @@ export async function apply(ctx, rawConfig = {}) {
             onBindSandbox: async (targetAgent, userId) => {
                 if (!execHostProvider)
                     return;
-                const handle = execHostProvider.handleForUser(userId);
-                const toolExecHosts = targetAgent.ctx?.toolExecHosts ??
-                    ctx.get('toolExecHosts');
-                if (toolExecHosts?.bind) {
-                    toolExecHosts.bind(targetAgent.sessionId, handle);
+                const sid = targetAgent.sessionId ?? targetAgent.id ?? targetAgent.session?.id;
+                if (!sid)
+                    return;
+                try {
+                    const handle = execHostProvider.handleForUser(userId);
+                    // MUST use `.get()` in Cordis — reading `ctx.toolExecHosts` directly
+                    // without injecting it throws `cannot get property "toolExecHosts" without inject`.
+                    const agentExecHosts = typeof targetAgent.ctx?.get === 'function'
+                        ? targetAgent.ctx.get('toolExecHosts')
+                        : undefined;
+                    const toolExecHosts = agentExecHosts ??
+                        ctx.get('toolExecHosts');
+                    if (typeof toolExecHosts?.bind === 'function') {
+                        toolExecHosts.bind(sid, handle);
+                    }
+                }
+                catch (err) {
+                    ctx.logger.warn(`[multiuser] Failed to bind sandbox exec host for session "${sid}":`, err);
                 }
             },
         });

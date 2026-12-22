@@ -150,7 +150,7 @@ export async function applyAgentGuard(
   options: AgentGuardOptions,
 ): Promise<{ prunedTools: string[]; prunedSkills: string[]; ownerUserId?: string; skippedReason?: string }> {
   const { repo, sandboxEnabled, resolveOwnerByCwd, onSessionClaimed, onBindSandbox } = options;
-  const sessionId = agent.sessionId || agent.session?.id;
+  const sessionId = agent.sessionId || agent.id || agent.session?.id;
   if (!sessionId) {
     return { prunedTools: [], prunedSkills: [], skippedReason: 'no-session-id' };
   }

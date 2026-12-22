@@ -116,7 +116,7 @@ export function clampSandboxModeForUser(requestedMode) {
  */
 export async function applyAgentGuard(agent, options) {
     const { repo, sandboxEnabled, resolveOwnerByCwd, onSessionClaimed, onBindSandbox } = options;
-    const sessionId = agent.sessionId || agent.session?.id;
+    const sessionId = agent.sessionId || agent.id || agent.session?.id;
     if (!sessionId) {
         return { prunedTools: [], prunedSkills: [], skippedReason: 'no-session-id' };
     }
