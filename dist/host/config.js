@@ -1,3 +1,4 @@
+import os from 'node:os';
 import path from 'node:path';
 function parseBool(value, fallback) {
     if (value === undefined || value === '')
@@ -39,8 +40,10 @@ export const DEFAULT_PUBLIC_PATHS = Object.freeze([
     '/favicon.ico',
 ]);
 export function resolveConfig(input = {}, env = process.env) {
-    const dbPath = path.resolve(input.dbPath ?? env.DSH_AUTH_DB_PATH ?? '/var/lib/dsh-auth/auth.db');
-    const workspacesDir = path.resolve(input.workspacesDir ?? env.DSH_SANDBOX_WORKSPACES_DIR ?? '/data/dsh-workspaces');
+    const dshHome = env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
+    const defaultBaseDir = path.join(dshHome, 'multiuser');
+    const dbPath = path.resolve(input.dbPath ?? env.DSH_AUTH_DB_PATH ?? path.join(defaultBaseDir, 'auth.db'));
+    const workspacesDir = path.resolve(input.workspacesDir ?? env.DSH_SANDBOX_WORKSPACES_DIR ?? path.join(defaultBaseDir, 'workspaces'));
     const cookieName = (input.cookieName ?? env.DSH_AUTH_COOKIE_NAME ?? 'dsh_session').trim();
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cookieName)) {
         throw new Error(`multiuser: invalid cookieName "${cookieName}"`);

@@ -1,3 +1,4 @@
+import os from 'node:os';
 import path from 'node:path';
 import type {
   CookieSecureMode,
@@ -49,11 +50,14 @@ export function resolveConfig(
   input: MultiuserPluginConfig = {},
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedMultiuserConfig {
+  const dshHome = env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
+  const defaultBaseDir = path.join(dshHome, 'multiuser');
+
   const dbPath = path.resolve(
-    input.dbPath ?? env.DSH_AUTH_DB_PATH ?? '/var/lib/dsh-auth/auth.db',
+    input.dbPath ?? env.DSH_AUTH_DB_PATH ?? path.join(defaultBaseDir, 'auth.db'),
   );
   const workspacesDir = path.resolve(
-    input.workspacesDir ?? env.DSH_SANDBOX_WORKSPACES_DIR ?? '/data/dsh-workspaces',
+    input.workspacesDir ?? env.DSH_SANDBOX_WORKSPACES_DIR ?? path.join(defaultBaseDir, 'workspaces'),
   );
   const cookieName = (input.cookieName ?? env.DSH_AUTH_COOKIE_NAME ?? 'dsh_session').trim();
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cookieName)) {

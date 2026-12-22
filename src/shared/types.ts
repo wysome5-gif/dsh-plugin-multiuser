@@ -110,7 +110,7 @@ export interface CatalogModelInfo {
 }
 
 export interface MultiuserPluginConfig {
-  /** Path to SQLite database file (default: env DSH_AUTH_DB_PATH or /var/lib/dsh-auth/auth.db). */
+  /** Path to SQLite database file (default: env DSH_AUTH_DB_PATH or $DSH_HOME/multiuser/auth.db). */
   dbPath?: string;
   /** Root directory containing per-user workspace mounts. */
   workspacesDir?: string;
