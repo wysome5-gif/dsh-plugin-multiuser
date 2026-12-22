@@ -658,6 +658,31 @@ test('tools/execute sandbox interceptor routes regular users strictly to contain
         assert.equal(bashRes.isError, false);
         assert.match(bashRes.content[0]?.text ?? '', /\[sandbox:dsh-sbx-u_alice cwd=\/workspace exit=0\]/);
         assert.equal(execCalls[0]?.cwd, '/workspace');
+        // Verify canonical DSH bash foreground output schema fields
+        const bashVal = bashRes.value;
+        assert.equal(bashVal.kind, 'foreground');
+        assert.equal(bashVal.cwd, '/workspace');
+        assert.equal(bashVal.exitCode, 0);
+        assert.equal(bashVal.signal, null);
+        assert.equal(bashVal.timedOut, false);
+        assert.equal(bashVal.aborted, false);
+        assert.equal(typeof bashVal.timeoutMs, 'number');
+        // Verify canonical DSH read / write / glob output schema shapes
+        const writeRes = await guards.aroundExecute({ name: 'write', arguments: { file_path: '/home/host/.dsh/multiuser/workspaces/u_alice/1.txt', content: 'hi' }, agent: { sessionId: 'sess_alice' } }, async () => { throw new Error('host leaked'); });
+        const writeVal = writeRes.value;
+        assert.equal(writeVal.path, '/workspace/1.txt');
+        assert.equal(writeVal.operation, 'update'); // fake readFile always returns content
+        assert.equal(writeVal.after, 'hi');
+        const readRes = await guards.aroundExecute({ name: 'read', arguments: { file_path: '/workspace/1.txt' }, agent: { sessionId: 'sess_alice' } }, async () => { throw new Error('host leaked'); });
+        const readVal = readRes.value;
+        assert.equal(readVal.path, '/workspace/1.txt');
+        assert.equal(readVal.offset, 1);
+        assert.ok(Array.isArray(readVal.lines) && readVal.lines.length === 1);
+        assert.equal(readVal.totalLines, 1);
+        const globRes = await guards.aroundExecute({ name: 'glob', arguments: { pattern: '*.txt' }, agent: { sessionId: 'sess_alice' } }, async () => { throw new Error('host leaked'); });
+        const globVal = globRes.value;
+        assert.equal(globVal.root, '/workspace');
+        assert.ok(Array.isArray(globVal.paths));
         // 3. Regular user attempting read on host credentials is denied without touching host
         const readCred = await guards.aroundExecute({
             name: 'read',

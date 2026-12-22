@@ -172,16 +172,14 @@ export async function executeToolInSandbox(options: {
       if (res.stdout) parts.push(res.stdout.replace(/\n$/, ''));
       if (res.stderr) parts.push(`[stderr]\n${res.stderr.replace(/\n$/, '')}`);
       const combined = parts.join('\n');
-      if (res.exitCode !== 0) {
-        return {
-          isError: false,
-          value: { cwd, exitCode: res.exitCode, stdout: { text: res.stdout, truncated: false }, stderr: { text: res.stderr, truncated: false } },
-          content: [{ type: 'text', text: combined }],
-        };
-      }
       return okResult(combined, {
+        kind: 'foreground',
         cwd,
-        exitCode: res.exitCode,
+        exitCode: Number.isInteger(res.exitCode) ? res.exitCode : 1,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        timeoutMs,
         stdout: { text: res.stdout, truncated: false },
         stderr: { text: res.stderr, truncated: false },
       });
@@ -198,7 +196,12 @@ export async function executeToolInSandbox(options: {
       const limit = typeof rec.limit === 'number' && rec.limit > 0 ? Math.floor(rec.limit) : lines.length;
       const slice = lines.slice(offset - 1, offset - 1 + limit);
       const numbered = slice.map((l, idx) => `${offset + idx}\t${l}`).join('\n');
-      return okResult(numbered);
+      return okResult(numbered, {
+        path: containerPath,
+        offset,
+        lines: slice.map((text, idx) => ({ number: offset + idx, text })),
+        totalLines: lines.length,
+      });
     }
 
     // ---- File Write ----
@@ -207,8 +210,20 @@ export async function executeToolInSandbox(options: {
       const content = typeof rec.content === 'string' ? rec.content : '';
       if (!rawPath) return errResult('sandbox: file_path is required', 'INVALID_ARGS');
       const containerPath = translatePathToContainer(rawPath, hostWorkspacePath);
+      let before: string | null = null;
+      try {
+        before = await handle.readFile(containerPath);
+      } catch {
+        before = null;
+      }
       await handle.writeFile(containerPath, content);
-      return okResult(`Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${containerPath} (sandbox)`);
+      const operation: 'create' | 'update' = before === null ? 'create' : 'update';
+      return okResult(`Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${containerPath} (sandbox)`, {
+        path: containerPath,
+        operation,
+        before,
+        after: content,
+      });
     }
 
     // ---- File Edit ----
@@ -225,7 +240,11 @@ export async function executeToolInSandbox(options: {
       }
       const next = replaceAll ? existing.replaceAll(oldStr, newStr) : existing.replace(oldStr, newStr);
       await handle.writeFile(containerPath, next);
-      return okResult(`Updated ${containerPath} (sandbox)`);
+      return okResult(`Updated ${containerPath} (sandbox)`, {
+        path: containerPath,
+        before: existing,
+        after: next,
+      });
     }
 
     // ---- Glob ----
@@ -236,7 +255,15 @@ export async function executeToolInSandbox(options: {
       // Prefer rg --files, fallback to POSIX find inside container
       const cmd = `if command -v rg >/dev/null 2>&1; then rg --files --hidden --glob '!.git' --glob ${shellQuote(pattern)} .; else find . -maxdepth 6 -not -path '*/.git*' -name ${shellQuote(pattern)}; fi | head -n 200`;
       const res = await handle.execCommand(cmd, { cwd, signal });
-      return okResult(res.stdout.trim() || '(no matches)');
+      const paths = res.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && line !== '.')
+        .map((line) => (line.startsWith('./') ? line.slice(2) : line));
+      return okResult(paths.join('\n') || '(no matches)', {
+        root: cwd,
+        paths,
+      });
     }
 
     // ---- Grep ----
@@ -247,7 +274,17 @@ export async function executeToolInSandbox(options: {
       const cwd = rawPath ? translatePathToContainer(rawPath, hostWorkspacePath) : '/workspace';
       const cmd = `if command -v rg >/dev/null 2>&1; then rg -n --no-heading --color=never -- ${shellQuote(pattern)} .; else grep -rn -- ${shellQuote(pattern)} .; fi | head -n 250`;
       const res = await handle.execCommand(cmd, { cwd, signal });
-      return okResult(res.stdout.trim() || '(no matches)');
+      const matches: Array<{ path: string; lineNumber: number; line: string }> = [];
+      for (const rawLine of res.stdout.split('\n')) {
+        if (!rawLine) continue;
+        const m = /^(.*?):(\d+):(.*)$/.exec(rawLine);
+        if (!m) continue;
+        const file = m[1]!.startsWith('./') ? m[1]!.slice(2) : m[1]!;
+        const lineNumber = Number.parseInt(m[2]!, 10);
+        if (!Number.isFinite(lineNumber)) continue;
+        matches.push({ path: file, lineNumber, line: m[3]! });
+      }
+      return okResult(res.stdout.trim() || '(no matches)', { matches });
     }
 
     // ---- ls ----
