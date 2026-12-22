@@ -34,7 +34,11 @@ export function buildHardenedContainerArgs(input) {
         '--read-only',
         '--tmpfs', '/tmp:rw,noexec,nosuid,size=256m',
         // 3. Per-user persistent workspace (only writable area)
-        '-v', `${input.workspacePath}:/workspace:rw,nosuid,nodev`,
+        // Note: Podman supports `nosuid,nodev` in `-v` mount flags; Docker rejects them (`invalid mode`).
+        '-v',
+        input.runtime === 'podman'
+            ? `${input.workspacePath}:/workspace:rw,nosuid,nodev`
+            : `${input.workspacePath}:/workspace:rw`,
         '-w', '/workspace',
         // 4. Compute limits (prevent fork bombs / OOM DoS)
         '--cpus=1',

@@ -307,6 +307,17 @@ test('sandbox manager generates hardened container args & handles lifecycle + id
         ]) {
             assert.ok(args.includes(flag), `missing hardened flag: ${flag}`);
         }
+        assert.ok(args.includes('/data/dsh-workspaces/u_alice:/workspace:rw,nosuid,nodev'));
+        // Docker does not support `nosuid,nodev` in `-v` mount flags (returns `invalid mode`)
+        const dockerArgs = buildHardenedContainerArgs({
+            runtime: 'docker',
+            containerName: containerNameForUser('u_alice'),
+            image: 'node:22-bookworm-slim',
+            workspacePath: '/data/dsh-workspaces/u_alice',
+            networkMode: 'none',
+        });
+        assert.ok(dockerArgs.includes('/data/dsh-workspaces/u_alice:/workspace:rw'));
+        assert.equal(dockerArgs.some((a) => a.includes('nosuid,nodev')), false);
         const name = await manager.ensureRunning('u_alice');
         assert.equal(name, 'dsh-sbx-u_alice');
         assert.equal(state, 'running');
