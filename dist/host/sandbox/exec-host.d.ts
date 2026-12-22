@@ -12,6 +12,8 @@ export interface ContainerExecHandle {
     execCommand(cmd: string, args?: {
         timeoutMs?: number;
         cwd?: string;
+        signal?: AbortSignal;
+        stdin?: string;
     }): Promise<{
         exitCode: number;
         stdout: string;

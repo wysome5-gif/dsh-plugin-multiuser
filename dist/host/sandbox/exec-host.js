@@ -35,24 +35,43 @@ export class ContainerExecHostProvider {
             const containerName = await manager.ensureRunning(userId);
             manager.touch(userId);
             return new Promise((resolve, reject) => {
+                if (options.signal?.aborted) {
+                    reject(new Error('sandbox: command aborted before start'));
+                    return;
+                }
                 const child = spawn(config.sandboxRuntime, ['exec', '-i', containerName, ...argv], {
                     stdio: ['pipe', 'pipe', 'pipe'],
                 });
                 let stdout = '';
                 let stderr = '';
                 let settled = false;
-                const timer = setTimeout(() => {
+                const finishReject = (err) => {
                     if (settled)
                         return;
                     settled = true;
+                    clearTimeout(timer);
+                    options.signal?.removeEventListener('abort', onAbort);
+                    reject(err);
+                };
+                const onAbort = () => {
                     try {
-                        // Kill process group inside container to avoid zombie loops
                         child.kill('SIGKILL');
                     }
                     catch {
                         // ignore
                     }
-                    reject(new Error(`sandbox: command timed out after ${options.timeoutMs ?? 60_000}ms`));
+                    finishReject(new Error('sandbox: command aborted'));
+                };
+                options.signal?.addEventListener('abort', onAbort, { once: true });
+                const timer = setTimeout(() => {
+                    try {
+                        // Kill process inside container to avoid zombie loops
+                        child.kill('SIGKILL');
+                    }
+                    catch {
+                        // ignore
+                    }
+                    finishReject(new Error(`sandbox: command timed out after ${options.timeoutMs ?? 60_000}ms`));
                 }, options.timeoutMs ?? 60_000);
                 child.stdout.on('data', (chunk) => {
                     stdout += chunk.toString('utf8');
@@ -61,17 +80,14 @@ export class ContainerExecHostProvider {
                     stderr += chunk.toString('utf8');
                 });
                 child.on('error', (err) => {
-                    clearTimeout(timer);
-                    if (settled)
-                        return;
-                    settled = true;
-                    reject(err);
+                    finishReject(err);
                 });
                 child.on('close', (code) => {
-                    clearTimeout(timer);
                     if (settled)
                         return;
                     settled = true;
+                    clearTimeout(timer);
+                    options.signal?.removeEventListener('abort', onAbort);
                     resolve({ exitCode: code ?? 1, stdout, stderr });
                 });
                 if (options.stdin !== undefined) {
@@ -98,6 +114,8 @@ export class ContainerExecHostProvider {
                 const cwd = normalizeContainerPath(args.cwd ?? '/workspace');
                 return runExec(['/bin/sh', '-c', `cd -- "$1" && exec /bin/sh -c "$2"`, '--', cwd, cmd], {
                     timeoutMs: args.timeoutMs,
+                    signal: args.signal,
+                    stdin: args.stdin,
                 });
             },
             async readFile(containerPath) {

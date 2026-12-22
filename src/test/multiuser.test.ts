@@ -20,6 +20,7 @@ import {
   containerNameForUser,
   createHttpMiddleware,
   createMultiuserRemoteAccessPolicy,
+  createSandboxToolGuards,
   ensureDefaultPluginGrants,
   evaluateRpcAccess,
   evaluateToolPermission,
@@ -30,6 +31,7 @@ import {
   redactSecrets,
   resolveConfig,
   sanitizeUploadFilename,
+  translatePathToContainer,
   validatePasswordStrength,
   verifyPassword,
 } from '../host/index.js';
@@ -672,5 +674,152 @@ test('per-user cloud/sandbox workspace auto-provisioning, binding & session ACL 
   } finally {
     repo.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tools/execute sandbox interceptor routes regular users strictly to container and blocks escapes', async () => {
+  const repo = new MultiuserRepository(':memory:');
+  try {
+    const pw = await hashPassword('UserPass123!');
+    const admin = repo.createUser({
+      id: 'u_admin',
+      username: 'admin',
+      passwordHash: pw,
+      role: 'admin',
+      workspacePath: '/home/host/.dsh/multiuser/workspaces/u_admin',
+    });
+    const alice = repo.createUser({
+      id: 'u_alice',
+      username: 'alice',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: '/home/host/.dsh/multiuser/workspaces/u_alice',
+    });
+    repo.assignSessionOwner('sess_admin', admin.id);
+    repo.assignSessionOwner('sess_alice', alice.id);
+
+    const execCalls: Array<{ cmd: string; cwd?: string }> = [];
+    const fakeProvider = {
+      handleForUser(userId: string) {
+        return {
+          id: `sbx:${userId}`,
+          kind: 'container-sandbox' as const,
+          userId,
+          containerName: `dsh-sbx-${userId}`,
+          runtime: 'docker',
+          daemonPath: '/opt/dsh-daemon/daemon.js',
+          async openStdio() { throw new Error('unused'); },
+          async execCommand(cmd: string, args?: { cwd?: string }) {
+            execCalls.push({ cmd, cwd: args?.cwd });
+            return { exitCode: 0, stdout: '/workspace\n', stderr: '' };
+          },
+          async readFile(containerPath: string) {
+            return `file:${containerPath}`;
+          },
+          async writeFile() {},
+        };
+      },
+    };
+
+    const config = resolveConfig({ sandboxEnabled: true, sandboxRuntime: 'docker' });
+    const guards = createSandboxToolGuards({
+      repo,
+      config,
+      execHostProvider: fakeProvider as unknown as import('../host/sandbox/exec-host.js').ContainerExecHostProvider,
+    });
+
+    // 1. Path translation: host workspace -> /workspace, outside paths rejected
+    assert.equal(
+      translatePathToContainer('/home/host/.dsh/multiuser/workspaces/u_alice/a.txt', alice.workspacePath),
+      '/workspace/a.txt',
+    );
+    assert.throws(() => translatePathToContainer('/home/host/.dsh/.credentials.yaml', alice.workspacePath));
+    assert.throws(() => translatePathToContainer('/home/host/.dsh/multiuser/workspaces/u_bob/x', alice.workspacePath));
+
+    // 2. Regular user bash short-circuits next() and runs inside container with rewritten cwd
+    let hostCalled = false;
+    const bashRes = await guards.aroundExecute(
+      {
+        name: 'bash',
+        arguments: { command: 'pwd', workdir: '/home/host/.dsh/multiuser/workspaces/u_alice' },
+        agent: { sessionId: 'sess_alice' },
+      },
+      async () => {
+        hostCalled = true;
+        return { isError: false, content: [{ type: 'text', text: 'HOST_LEAK' }] };
+      },
+    );
+    assert.equal(hostCalled, false, 'host tool body MUST never execute for regular user');
+    assert.equal(bashRes.isError, false);
+    assert.match(bashRes.content[0]?.text ?? '', /\[sandbox:dsh-sbx-u_alice cwd=\/workspace exit=0\]/);
+    assert.equal(execCalls[0]?.cwd, '/workspace');
+
+    // 3. Regular user attempting read on host credentials is denied without touching host
+    const readCred = await guards.aroundExecute(
+      {
+        name: 'read',
+        arguments: { file_path: '/home/host/.dsh/.credentials.yaml' },
+        agent: { sessionId: 'sess_alice' },
+      },
+      async () => {
+        hostCalled = true;
+        return { isError: false, content: [{ type: 'text', text: 'SECRET' }] };
+      },
+    );
+    assert.equal(hostCalled, false);
+    assert.equal(readCred.isError, true);
+    assert.equal(readCred.error?.code, 'SANDBOX_ACCESS_DENIED');
+
+    // 4. Escalation to danger-full-access blocked in pre-execute
+    const esc = await guards.preExecute(
+      {
+        name: 'bash',
+        arguments: { command: 'id', sandbox_permissions: 'danger-full-access' },
+        agent: { sessionId: 'sess_alice' },
+      },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(esc.kind, 'deny');
+
+    // 5. Admin bypasses sandbox and calls host next()
+    let adminHostCalled = false;
+    const adminRes = await guards.aroundExecute(
+      {
+        name: 'bash',
+        arguments: { command: 'id' },
+        agent: { sessionId: 'sess_admin' },
+      },
+      async () => {
+        adminHostCalled = true;
+        return { isError: false, content: [{ type: 'text', text: 'ADMIN_HOST_OK' }] };
+      },
+    );
+    assert.equal(adminHostCalled, true);
+    assert.equal(adminRes.content[0]?.text, 'ADMIN_HOST_OK');
+
+    // 6. Fail-closed when sandbox is disabled or unavailable (never calls next())
+    const lockedGuards = createSandboxToolGuards({
+      repo,
+      config: resolveConfig({ sandboxEnabled: false }),
+      execHostProvider: undefined,
+    });
+    let leaked = false;
+    const preLocked = await lockedGuards.preExecute(
+      { name: 'bash', arguments: { command: 'id' }, agent: { sessionId: 'sess_alice' } },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(preLocked.kind, 'deny');
+    const execLocked = await lockedGuards.aroundExecute(
+      { name: 'bash', arguments: { command: 'id' }, agent: { sessionId: 'sess_alice' } },
+      async () => {
+        leaked = true;
+        return { isError: false, content: [{ type: 'text', text: 'LEAKED' }] };
+      },
+    );
+    assert.equal(leaked, false);
+    assert.equal(execLocked.isError, true);
+    assert.equal(execLocked.error?.code, 'SANDBOX_UNAVAILABLE');
+  } finally {
+    repo.close();
   }
 });

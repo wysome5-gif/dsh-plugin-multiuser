@@ -18,6 +18,7 @@ export { applyAgentGuard, evaluateToolPermission, clampSandboxModeForUser, DEFAU
 export { QuotaGuard } from './guard/quota-guard.js';
 export { UserSandboxManager, buildHardenedContainerArgs, containerNameForUser } from './sandbox/manager.js';
 export { ContainerExecHostProvider } from './sandbox/exec-host.js';
+export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
 export { classifyPluginRisk, isHardBlockedPlugin, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
 export { UserWorkspaceService, defaultCloudWorkspaceTitle } from './guard/workspace-service.js';
 /**

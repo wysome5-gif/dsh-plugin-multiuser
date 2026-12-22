@@ -15,6 +15,7 @@ import { normalizeEndpoint } from './guard/rpc-guard.js';
 import { UserWorkspaceService, } from './guard/workspace-service.js';
 import { ContainerExecHostProvider } from './sandbox/exec-host.js';
 import { UserSandboxManager } from './sandbox/manager.js';
+import { createSandboxToolGuards } from './sandbox/tool-interceptor.js';
 /** Stable DSH plugin name. */
 export const name = 'dsh-plugin-multiuser';
 /** Services required before mounting. */
@@ -33,6 +34,7 @@ export { applyAgentGuard, evaluateToolPermission, clampSandboxModeForUser, DEFAU
 export { QuotaGuard } from './guard/quota-guard.js';
 export { UserSandboxManager, buildHardenedContainerArgs, containerNameForUser } from './sandbox/manager.js';
 export { ContainerExecHostProvider } from './sandbox/exec-host.js';
+export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
 export { classifyPluginRisk, isHardBlockedPlugin, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
 export { UserWorkspaceService, defaultCloudWorkspaceTitle } from './guard/workspace-service.js';
 /**
@@ -412,6 +414,19 @@ export async function apply(ctx, rawConfig = {}) {
     }, { prepend: true });
     ctx.effect(() => offAgent, 'dsh-plugin-multiuser: agent guard');
     hookChecks.agentGuard = true;
+    // ---- 6.5 Real Tool Execution Sandbox Interceptor (`tools/pre-execute` + `tools/execute`) ----
+    // Guarantees regular users' bash / read / write / edit / glob / grep calls NEVER run on host:
+    // they are short-circuited BEFORE the host tool body and executed inside `dsh-sbx-<userId>`.
+    const toolGuards = createSandboxToolGuards({
+        repo,
+        config,
+        execHostProvider,
+        resolveOwnerByCwd: (cwd) => workspaceService.findUserIdByCwd(cwd),
+    });
+    const offPreTool = ctx.on('tools/pre-execute', toolGuards.preExecute, { prepend: true });
+    const offExecTool = ctx.on('tools/execute', toolGuards.aroundExecute, { prepend: true });
+    ctx.effect(() => offPreTool, 'dsh-plugin-multiuser: tools pre-execute guard');
+    ctx.effect(() => offExecTool, 'dsh-plugin-multiuser: tools execute sandbox redirect');
     // ---- 7. Fail-Closed Startup Self-Check ----
     if (config.failClosed) {
         const failed = Object.entries(hookChecks)
