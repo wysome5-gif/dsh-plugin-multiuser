@@ -1,0 +1,249 @@
+import { execFile as execFileCb } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { sanitizeUserId } from '../db/repository.js';
+const execFileAsync = promisify(execFileCb);
+export const defaultCommandRunner = {
+    async exec(binary, args, options) {
+        const res = await execFileAsync(binary, [...args], {
+            timeout: options?.timeoutMs ?? 30_000,
+            maxBuffer: 4 * 1024 * 1024,
+            windowsHide: true,
+        });
+        return {
+            stdout: String(res.stdout),
+            stderr: String(res.stderr),
+        };
+    },
+};
+/**
+ * Hard-coded immutable container security baseline.
+ * Matches every line of the security specification in deepseek_harness.md §3.4.3.
+ */
+export function buildHardenedContainerArgs(input) {
+    const args = [
+        'run',
+        '-d',
+        '--name', input.containerName,
+        // 1. Non-privileged user & capability drop
+        '--user', '1000:1000',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges:true',
+        // 2. Read-only rootfs + restricted tmpfs
+        '--read-only',
+        '--tmpfs', '/tmp:rw,noexec,nosuid,size=256m',
+        // 3. Per-user persistent workspace (only writable area)
+        '-v', `${input.workspacePath}:/workspace:rw,nosuid,nodev`,
+        '-w', '/workspace',
+        // 4. Compute limits (prevent fork bombs / OOM DoS)
+        '--cpus=1',
+        '--memory=1g',
+        '--memory-swap=1g',
+        '--pids-limit=128',
+        // 5. Labels for lifecycle management & auditing
+        '--label', 'dsh.multiuser.sandbox=true',
+        '--label', `dsh.multiuser.container=${input.containerName}`,
+        // Ensure zero host env leakage
+        '-e', 'HOME=/workspace',
+        '-e', 'TMPDIR=/tmp',
+    ];
+    // 6. Network isolation (default: completely disconnected)
+    if (input.networkMode === 'restricted-proxy' && input.proxyUrl) {
+        args.push('--network', input.restrictedNetworkName ?? 'dsh-internal-proxy');
+        args.push('-e', `HTTP_PROXY=${input.proxyUrl}`);
+        args.push('-e', `HTTPS_PROXY=${input.proxyUrl}`);
+        args.push('-e', `http_proxy=${input.proxyUrl}`);
+        args.push('-e', `https_proxy=${input.proxyUrl}`);
+        args.push('-e', 'NO_PROXY=localhost,127.0.0.1');
+    }
+    else {
+        args.push('--network=none');
+    }
+    // Keep container alive waiting for `exec -i ... daemon.js serve --stdio`
+    args.push(input.image, 'sleep', 'infinity');
+    return args;
+}
+export function containerNameForUser(userId) {
+    const safe = sanitizeUserId(userId);
+    return `dsh-sbx-${safe}`;
+}
+/**
+ * Manages per-user container sandbox lifecycle:
+ * - On-demand create / start / reuse
+ * - Idle auto-stop after N minutes (default 30 min)
+ * - Hard reset / destroy (optionally wiping workspace)
+ */
+export class UserSandboxManager {
+    lastActive = new Map();
+    stateCache = new Map();
+    pending = new Map();
+    idleTimer;
+    runner;
+    config;
+    onAudit;
+    constructor(options) {
+        this.config = options.config;
+        this.runner = options.runner ?? defaultCommandRunner;
+        this.onAudit = options.onAudit;
+    }
+    workspacePathForUser(userId) {
+        const safe = sanitizeUserId(userId);
+        const ws = path.resolve(this.config.workspacesDir, safe);
+        const root = path.resolve(this.config.workspacesDir);
+        if (!ws.startsWith(root + path.sep)) {
+            throw new Error(`multiuser: workspace path escape detected for user "${safe}"`);
+        }
+        return ws;
+    }
+    startIdleReaper() {
+        if (this.idleTimer)
+            return;
+        const intervalMs = 60_000;
+        this.idleTimer = setInterval(() => {
+            void this.reapIdleContainers();
+        }, intervalMs);
+        this.idleTimer.unref?.();
+    }
+    stopIdleReaper() {
+        if (this.idleTimer) {
+            clearInterval(this.idleTimer);
+            this.idleTimer = undefined;
+        }
+    }
+    touch(userId, nowMs = Date.now()) {
+        this.lastActive.set(userId, nowMs);
+    }
+    getStatusSnapshot(userId) {
+        const safe = sanitizeUserId(userId);
+        return {
+            userId: safe,
+            containerName: containerNameForUser(safe),
+            workspacePath: this.workspacePathForUser(safe),
+            state: this.stateCache.get(safe) ?? 'unknown',
+            lastActiveAt: this.lastActive.get(safe) ?? null,
+        };
+    }
+    async inspectState(userId) {
+        const name = containerNameForUser(userId);
+        try {
+            const { stdout } = await this.runner.exec(this.config.sandboxRuntime, [
+                'inspect',
+                '-f',
+                '{{.State.Running}}',
+                name,
+            ]);
+            const val = stdout.trim().toLowerCase();
+            const state = val === 'true' ? 'running' : 'stopped';
+            this.stateCache.set(userId, state);
+            return state;
+        }
+        catch {
+            this.stateCache.set(userId, 'missing');
+            return 'missing';
+        }
+    }
+    /**
+     * Ensure the user's container exists and is running, serialized per userId.
+     * Returns the container name.
+     */
+    async ensureRunning(userId) {
+        const safe = sanitizeUserId(userId);
+        const existing = this.pending.get(safe);
+        if (existing)
+            return existing;
+        const task = this.doEnsureRunning(safe).finally(() => {
+            this.pending.delete(safe);
+        });
+        this.pending.set(safe, task);
+        return task;
+    }
+    async doEnsureRunning(userId) {
+        const containerName = containerNameForUser(userId);
+        const workspacePath = this.workspacePathForUser(userId);
+        fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(path.join(workspacePath, 'uploads'), { recursive: true, mode: 0o700 });
+        const state = await this.inspectState(userId);
+        if (state === 'running') {
+            this.touch(userId);
+            return containerName;
+        }
+        if (state === 'stopped') {
+            await this.runner.exec(this.config.sandboxRuntime, ['start', containerName]);
+            this.stateCache.set(userId, 'running');
+            this.touch(userId);
+            this.onAudit?.({
+                userId,
+                action: 'sandbox.start',
+                target: containerName,
+                result: 'allow',
+            });
+            return containerName;
+        }
+        // Create fresh hardened container
+        const runArgs = buildHardenedContainerArgs({
+            runtime: this.config.sandboxRuntime,
+            containerName,
+            image: this.config.sandboxImage,
+            workspacePath,
+            networkMode: this.config.sandboxNetworkMode,
+            proxyUrl: this.config.sandboxProxyUrl,
+        });
+        await this.runner.exec(this.config.sandboxRuntime, runArgs, { timeoutMs: 60_000 });
+        this.stateCache.set(userId, 'running');
+        this.touch(userId);
+        this.onAudit?.({
+            userId,
+            action: 'sandbox.create',
+            target: containerName,
+            result: 'allow',
+            meta: { image: this.config.sandboxImage, networkMode: this.config.sandboxNetworkMode },
+        });
+        return containerName;
+    }
+    async stop(userId) {
+        const containerName = containerNameForUser(userId);
+        await this.runner.exec(this.config.sandboxRuntime, ['stop', '-t', '5', containerName]).catch(() => { });
+        this.stateCache.set(userId, 'stopped');
+        this.onAudit?.({
+            userId,
+            action: 'sandbox.stop',
+            target: containerName,
+            result: 'allow',
+        });
+    }
+    async destroy(userId, wipeWorkspace = false) {
+        const safe = sanitizeUserId(userId);
+        const containerName = containerNameForUser(safe);
+        await this.runner.exec(this.config.sandboxRuntime, ['rm', '-f', containerName]).catch(() => { });
+        this.stateCache.set(safe, 'missing');
+        this.lastActive.delete(safe);
+        if (wipeWorkspace) {
+            const ws = this.workspacePathForUser(safe);
+            if (fs.existsSync(ws)) {
+                fs.rmSync(ws, { recursive: true, force: true });
+            }
+        }
+        this.onAudit?.({
+            userId: safe,
+            action: 'sandbox.destroy',
+            target: containerName,
+            result: 'allow',
+            meta: { wipeWorkspace },
+        });
+    }
+    async reapIdleContainers(nowMs = Date.now()) {
+        const timeoutMs = this.config.sandboxIdleTimeoutMin * 60_000;
+        const stopped = [];
+        for (const [userId, lastMs] of [...this.lastActive.entries()]) {
+            if (nowMs - lastMs < timeoutMs)
+                continue;
+            if (this.stateCache.get(userId) !== 'running')
+                continue;
+            await this.stop(userId);
+            stopped.push(userId);
+        }
+        return stopped;
+    }
+}
+//# sourceMappingURL=manager.js.map

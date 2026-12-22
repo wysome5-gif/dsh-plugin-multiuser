@@ -1,0 +1,69 @@
+# Production reference deployment:
+# - DSH Host (behind Caddy/Nginx HTTPS reverse proxy)
+# - Optional restricted outbound Squid proxy for sandboxes (`restricted-proxy` mode)
+# Note: Prefer Rootless Podman on the host instead of mounting /var/run/docker.sock directly.
+
+services:
+  dsh-host:
+    image: node:22-bookworm-slim
+    container_name: dsh-host
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      DSH_AUTH_DB_PATH: /var/lib/dsh-auth/auth.db
+      DSH_SANDBOX_WORKSPACES_DIR: /data/dsh-workspaces
+      DSH_SANDBOX_NETWORK_MODE: none
+    volumes:
+      - dsh_auth_db:/var/lib/dsh-auth
+      - /data/dsh-workspaces:/data/dsh-workspaces
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - dsh-control
+
+  # Optional: only required if DSH_SANDBOX_NETWORK_MODE=restricted-proxy
+  egress-proxy:
+    image: ubuntu/squid:latest
+    container_name: dsh-egress-proxy
+    restart: unless-stopped
+    profiles:
+      - restricted-proxy
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - dsh-internal-proxy
+      - dsh-egress-wan
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: dsh-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    command: >
+      caddy reverse-proxy
+      --from https://dsh.example.com
+      --to http://dsh-host:3000
+    networks:
+      - dsh-control
+    depends_on:
+      - dsh-host
+
+networks:
+  dsh-control:
+    driver: bridge
+  dsh-internal-proxy:
+    driver: bridge
+    internal: true
+  dsh-egress-wan:
+    driver: bridge
+
+volumes:
+  dsh_auth_db:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,67 @@
+{
+  "name": "dsh-plugin-multiuser",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 多用户认证、RBAC 权限管控与 Per-User 容器沙箱隔离插件 (Host + Client)",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "multiuser",
+    "rbac",
+    "authentication",
+    "sandbox",
+    "podman",
+    "docker"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "./dist/host/index.js",
+  "types": "./dist/host/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/host/index.d.ts",
+      "default": "./dist/host/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client.bundle.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "docker",
+    "src/host/db/schema.sql",
+    "README.md",
+    ".env.example"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs && node scripts/build-client.mjs",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "clean": "rm -rf dist"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    },
+    "compatibility": {
+      "dsh": ">=0.3.0-alpha.1",
+      "dshReleases": {
+        "0.3.0-rc.4": "compatible"
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

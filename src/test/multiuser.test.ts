@@ -1,0 +1,676 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  ActiveSessionRegistry,
+  DEFAULT_BASE_PLUGIN_GRANTS,
+  LoginRateLimiter,
+  MultiuserRepository,
+  QuotaGuard,
+  UserSandboxManager,
+  UserWorkspaceService,
+  applyAgentGuard,
+  buildHardenedContainerArgs,
+  buildSessionCookie,
+  clampSandboxModeForUser,
+  classifyPluginRisk,
+  containerNameForUser,
+  createHttpMiddleware,
+  createMultiuserRemoteAccessPolicy,
+  ensureDefaultPluginGrants,
+  evaluateRpcAccess,
+  evaluateToolPermission,
+  filterModelCatalogForUser,
+  filterSessionsForUser,
+  hashPassword,
+  parseCookie,
+  redactSecrets,
+  resolveConfig,
+  sanitizeUploadFilename,
+  validatePasswordStrength,
+  verifyPassword,
+} from '../host/index.js';
+import type { DshPeerScope } from '../host/types/dsh-ambient.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeFakePeer(principal: DshPeerScope['principal']): DshPeerScope {
+  const controller = new AbortController();
+  return {
+    id: `peer_${Math.random().toString(36).slice(2)}`,
+    ctx: {} as DshPeerScope['ctx'],
+    principal,
+    interactions: 'answer',
+    signal: controller.signal,
+    async dispose() {
+      controller.abort();
+    },
+  };
+}
+
+test('password hashing & verification (scrypt + timingSafeEqual)', async () => {
+  const hash = await hashPassword('StrongPass_2026!');
+  assert.ok(hash.startsWith('$scrypt$'));
+  assert.equal(await verifyPassword('StrongPass_2026!', hash), true);
+  assert.equal(await verifyPassword('WrongPass_2026!', hash), false);
+  assert.equal(await verifyPassword('', hash), false);
+  assert.notEqual(validatePasswordStrength('short'), null);
+  assert.notEqual(validatePasswordStrength('onlylowercase'), null);
+  assert.equal(validatePasswordStrength('StrongPass123'), null);
+});
+
+test('rate limiter locks after 5 failures in 5 minutes', () => {
+  const limiter = new LoginRateLimiter({ windowMs: 300_000, maxAttempts: 5, lockMs: 900_000 });
+  const t0 = 1_700_000_000_000;
+  for (let i = 0; i < 4; i++) {
+    const r = limiter.recordFailure('10.0.0.1', 'alice', t0 + i * 1000);
+    assert.equal(r.allowed, true);
+  }
+  const locked = limiter.recordFailure('10.0.0.1', 'alice', t0 + 5000);
+  assert.equal(locked.allowed, false);
+  assert.equal(locked.retryAfterSec, 900);
+  assert.equal(limiter.check('10.0.0.1', 'alice', t0 + 10_000).allowed, false);
+  // Unlocked after lock duration
+  assert.equal(limiter.check('10.0.0.1', 'alice', t0 + 910_000).allowed, true);
+});
+
+test('SQLite repository CRUD, grants, session ACL, usage & audit', async () => {
+  const dir = makeTempDir('dsh-mu-repo-');
+  const dbPath = path.join(dir, 'auth.db');
+  const repo = new MultiuserRepository(dbPath);
+  try {
+    const pw = await hashPassword('AlicePass123!');
+    const alice = repo.createUser({
+      id: 'u_alice',
+      username: 'alice',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: path.join(dir, 'ws', 'u_alice'),
+      dailyTokenLimit: 1000,
+    });
+    const bob = repo.createUser({
+      id: 'u_bob',
+      username: 'bob',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: path.join(dir, 'ws', 'u_bob'),
+    });
+
+    // Model grants
+    repo.replaceModelGrants(alice.id, [{ providerId: 'deepseek-official', modelId: 'deepseek-chat', isDefault: true }]);
+    assert.equal(repo.hasModelGrant(alice.id, 'deepseek-official', 'deepseek-chat'), true);
+    assert.equal(repo.hasModelGrant(alice.id, 'openai', 'gpt-4o'), false);
+
+    // Plugin grants
+    repo.replacePluginGrants(alice.id, [{ pluginId: 'knowledge-base', allowedTools: ['kb_search'] }]);
+    const pGrants = repo.listPluginGrants(alice.id);
+    assert.deepEqual(pGrants[0]?.allowedTools, ['kb_search']);
+
+    // Session ACL prevents claiming another user's session
+    repo.assignSessionOwner('sess_alice_1', alice.id);
+    assert.equal(repo.getSessionOwner('sess_alice_1'), alice.id);
+    assert.throws(() => repo.assignSessionOwner('sess_alice_1', bob.id));
+
+    // Token usage & quota
+    const quota = new QuotaGuard(repo);
+    assert.equal(quota.check(alice.id, '2026-12-22').allowed, true);
+    repo.addTokenUsage(alice.id, 600, 450, '2026-12-22');
+    const q = quota.check(alice.id, '2026-12-22');
+    assert.equal(q.allowed, false);
+    assert.equal(q.used, 1050);
+
+    // Audit log
+    repo.writeAuditLog({ userId: alice.id, action: 'rpc.block', target: 'pluginManager/install', result: 'deny' });
+    const logs = repo.listAuditLogs({ result: 'deny' });
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0]?.action, 'rpc.block');
+
+    // File permission check (0600)
+    const mode = fs.statSync(dbPath).mode & 0o777;
+    assert.equal(mode, 0o600);
+  } finally {
+    repo.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RPC guard & native remoteAccess policy enforce RBAC, session ACL, model whitelist, quota & redaction', async () => {
+  const repo = new MultiuserRepository(':memory:');
+  const quota = new QuotaGuard(repo);
+  try {
+    const pw = await hashPassword('UserPass123!');
+    const alice = repo.createUser({
+      id: 'u_alice',
+      username: 'alice',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: '/data/dsh-workspaces/u_alice',
+      dailyTokenLimit: 500,
+    });
+    const bob = repo.createUser({
+      id: 'u_bob',
+      username: 'bob',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: '/data/dsh-workspaces/u_bob',
+    });
+    repo.replaceModelGrants(alice.id, [{ providerId: 'deepseek-official', modelId: 'deepseek-chat', isDefault: true }]);
+    repo.assignSessionOwner('sess_a', alice.id);
+    repo.assignSessionOwner('sess_b', bob.id);
+
+    const alicePeer = makeFakePeer({ kind: 'dsh-user', userId: alice.id, username: 'alice', role: 'user' });
+    const adminPeer = makeFakePeer({ kind: 'owner' });
+
+    // Admin allowed everywhere
+    assert.equal(evaluateRpcAccess({ endpoint: 'pluginManager/install', payload: {}, peer: adminPeer, repo, quotaGuard: quota }).allow, true);
+
+    // Regular user blocked from pluginManager, pluginMarket, settings mutate, credentials write, execHosts local
+    for (const ep of ['pluginManager/install', 'pluginMarket/search', 'settings/mutate', 'credentials/get', 'credentials/set', 'credentials/unset', 'execHosts/switch']) {
+      const r = evaluateRpcAccess({ endpoint: ep, payload: { host: 'local' }, peer: alicePeer, repo, quotaGuard: quota });
+      assert.equal(r.allow, false, `expected ${ep} blocked`);
+      assert.equal(r.status, 403);
+    }
+    // Safe read-only metadata check credentials/describe is allowed (returns no secrets)
+    assert.equal(evaluateRpcAccess({ endpoint: 'credentials/describe', payload: { refs: [] }, peer: alicePeer, repo, quotaGuard: quota }).allow, true);
+
+    // Session ACL: alice allowed own session, blocked from bob's session
+    assert.equal(evaluateRpcAccess({ endpoint: 'session/get', payload: { sessionId: 'sess_a' }, peer: alicePeer, repo, quotaGuard: quota }).allow, true);
+    assert.equal(evaluateRpcAccess({ endpoint: 'session/get', payload: { sessionId: 'sess_b' }, peer: alicePeer, repo, quotaGuard: quota }).allow, false);
+
+    // Model whitelist secondary verification
+    assert.equal(evaluateRpcAccess({
+      endpoint: 'session/send',
+      payload: { sessionId: 'sess_a', providerId: 'deepseek-official', modelId: 'deepseek-chat' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    }).allow, true);
+    assert.equal(evaluateRpcAccess({
+      endpoint: 'session/send',
+      payload: { sessionId: 'sess_a', providerId: 'openai', modelId: 'gpt-4o' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    }).allow, false);
+
+    // Quota circuit breaker
+    repo.addTokenUsage(alice.id, 300, 300);
+    const over = evaluateRpcAccess({
+      endpoint: 'session/send',
+      payload: { sessionId: 'sess_a', providerId: 'deepseek-official', modelId: 'deepseek-chat' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    });
+    assert.equal(over.allow, false);
+    assert.equal(over.status, 429);
+
+    // Secret redaction & filtering helpers
+    const redacted = redactSecrets({ provider: 'openai', apiKey: 'sk-123', nested: { token: 'abc', safe: 'ok' } });
+    assert.equal(redacted.apiKey, '***REDACTED***');
+    assert.equal(redacted.nested.token, '***REDACTED***');
+    assert.equal(redacted.nested.safe, 'ok');
+
+    const catalog = filterModelCatalogForUser([
+      { providerId: 'deepseek-official', modelId: 'deepseek-chat' },
+      { providerId: 'openai', modelId: 'gpt-4o' },
+    ], alice.id, repo);
+    assert.equal(catalog.length, 1);
+
+    const sessions = filterSessionsForUser([{ sessionId: 'sess_a' }, { sessionId: 'sess_b' }], alice.id, repo);
+    assert.deepEqual(sessions, [{ sessionId: 'sess_a' }]);
+
+    // Native remoteAccess policy binds only owned session & global role, including DSH 0.3.x base actions/events
+    const policy = createMultiuserRemoteAccessPolicy(repo, quota);
+    const bindings = policy.bindings(alicePeer.principal);
+    assert.equal(bindings.length, 2); // global + sess_a
+    assert.equal(bindings[1]?.resource.id, 'sess_a');
+    assert.ok(bindings[0]?.role.actions.includes('models/catalog'));
+    assert.ok(bindings[0]?.role.actions.includes('event:llm/models-updated'));
+    assert.ok(bindings[0]?.role.actions.includes('llm/listProviders'));
+    assert.ok(bindings[0]?.role.actions.includes('commands/list'));
+    assert.ok(bindings[0]?.role.actions.includes('workspace/follow'));
+    assert.ok(bindings[1]?.role.actions.includes('session/create'));
+    assert.ok(bindings[1]?.role.actions.includes('session/prompt'));
+    assert.ok(bindings[1]?.role.actions.includes('event:api-session/status'));
+    assert.ok(bindings[1]?.role.actions.includes('userQuestions/answer'));
+    assert.equal(bindings[0]?.role.actions.includes('pluginManager/install'), false);
+
+    // Real DSH session/prompt respects quota and model whitelist
+    assert.equal(evaluateRpcAccess({
+      endpoint: 'session/prompt',
+      payload: { sessionId: 'sess_a', providerId: 'deepseek-official', modelId: 'deepseek-chat' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    }).allow, false); // alice already exceeded quota above
+
+    // Default base plugin grants helper
+    ensureDefaultPluginGrants(repo, bob.id, false);
+    const bobGrants = repo.listPluginGrants(bob.id).map((g) => g.pluginId);
+    assert.deepEqual(bobGrants, DEFAULT_BASE_PLUGIN_GRANTS.map((g) => g.pluginId));
+  } finally {
+    repo.close();
+  }
+});
+
+test('agent guard strips plugin_manager, blocks Phase 1 exec tools, and clamps danger-full-access', async () => {
+  const repo = new MultiuserRepository(':memory:');
+  try {
+    const pw = await hashPassword('UserPass123!');
+    const alice = repo.createUser({
+      id: 'u_alice',
+      username: 'alice',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: '/data/dsh-workspaces/u_alice',
+    });
+    repo.assignSessionOwner('sess_1', alice.id);
+    repo.replacePluginGrants(alice.id, [{ pluginId: 'kb-plugin', allowedTools: ['kb_search'] }]);
+
+    const tools = [
+      { name: 'plugin_manager', pluginId: 'core' },
+      { name: 'bash', pluginId: 'core' },
+      { name: 'read', pluginId: 'core' },
+      { name: 'kb_search', pluginId: 'kb-plugin' },
+      { name: 'kb_delete', pluginId: 'kb-plugin' },
+      { name: 'todo', pluginId: 'core' },
+    ];
+    const removed: string[] = [];
+    const appendedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+
+    const res = await applyAgentGuard(
+      {
+        sessionId: 'sess_1',
+        session: {
+          append(event, data) { appendedEvents.push({ event, data }); },
+        },
+        tools: {
+          list: () => tools,
+          unregister: (name) => removed.push(name),
+        },
+      },
+      { repo, sandboxEnabled: false },
+    );
+
+    assert.equal(res.ownerUserId, alice.id);
+    assert.ok(removed.includes('plugin_manager'));
+    assert.ok(removed.includes('bash'));
+    assert.ok(removed.includes('read'));
+    assert.ok(removed.includes('kb_delete'));
+    assert.equal(removed.includes('kb_search'), false);
+    assert.equal(removed.includes('todo'), false);
+    assert.equal(appendedEvents[0]?.event, 'sandbox/mode');
+    assert.equal(appendedEvents[0]?.data.mode, 'read-only');
+
+    // danger-full-access escalation always clamped
+    assert.equal(clampSandboxModeForUser('danger-full-access'), 'read-only');
+    assert.equal(clampSandboxModeForUser('workspace-write'), 'workspace-write');
+
+    // With sandbox enabled, container-routed bash is allowed while plugin_manager remains stripped
+    assert.equal(evaluateToolPermission({ name: 'bash', pluginId: 'core' }, alice.id, repo, true).allowed, true);
+    assert.equal(evaluateToolPermission({ name: 'plugin_manager', pluginId: 'core' }, alice.id, repo, true).allowed, false);
+  } finally {
+    repo.close();
+  }
+});
+
+test('sandbox manager generates hardened container args & handles lifecycle + idle reap', async () => {
+  const dir = makeTempDir('dsh-mu-sbx-');
+  const calls: Array<{ binary: string; args: readonly string[] }> = [];
+  let state: 'missing' | 'running' | 'stopped' = 'missing';
+
+  const config = resolveConfig({
+    dbPath: path.join(dir, 'auth.db'),
+    workspacesDir: path.join(dir, 'ws'),
+    sandboxRuntime: 'podman',
+    sandboxNetworkMode: 'none',
+    sandboxIdleTimeoutMin: 30,
+  });
+
+  const manager = new UserSandboxManager({
+    config,
+    runner: {
+      async exec(binary, args) {
+        calls.push({ binary, args });
+        if (args[0] === 'inspect') {
+          if (state === 'missing') throw new Error('no such container');
+          return { stdout: state === 'running' ? 'true\n' : 'false\n', stderr: '' };
+        }
+        if (args[0] === 'run') state = 'running';
+        if (args[0] === 'start') state = 'running';
+        if (args[0] === 'stop') state = 'stopped';
+        if (args[0] === 'rm') state = 'missing';
+        return { stdout: '', stderr: '' };
+      },
+    },
+  });
+
+  try {
+    const args = buildHardenedContainerArgs({
+      runtime: 'podman',
+      containerName: containerNameForUser('u_alice'),
+      image: 'dsh-user-sandbox:latest',
+      workspacePath: '/data/dsh-workspaces/u_alice',
+      networkMode: 'none',
+    });
+    for (const flag of [
+      '--user', '1000:1000',
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges:true',
+      '--read-only',
+      '--tmpfs', '/tmp:rw,noexec,nosuid,size=256m',
+      '--cpus=1',
+      '--memory=1g',
+      '--memory-swap=1g',
+      '--pids-limit=128',
+      '--network=none',
+    ]) {
+      assert.ok(args.includes(flag), `missing hardened flag: ${flag}`);
+    }
+
+    const name = await manager.ensureRunning('u_alice');
+    assert.equal(name, 'dsh-sbx-u_alice');
+    assert.equal(state, 'running');
+
+    // Idle reap stops container after 31 minutes
+    const stopped = await manager.reapIdleContainers(Date.now() + 31 * 60_000);
+    assert.deepEqual(stopped, ['u_alice']);
+    assert.equal(state, 'stopped');
+
+    // Re-running restarts stopped container instead of recreating
+    await manager.ensureRunning('u_alice');
+    assert.equal(state, 'running');
+    assert.ok(calls.some((c) => c.args[0] === 'start'));
+
+    // Destroy removes container
+    await manager.destroy('u_alice', false);
+    assert.equal(state, 'missing');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP auth middleware: unauthenticated 401/redirect, login cookie, admin RBAC, upload safety & kick', async () => {
+  const dir = makeTempDir('dsh-mu-http-');
+  const dbPath = path.join(dir, 'auth.db');
+  const wsDir = path.join(dir, 'ws');
+  const config = resolveConfig({ dbPath, workspacesDir: wsDir, cookieSecure: 'false', sandboxEnabled: false });
+  const repo = new MultiuserRepository(dbPath);
+  const registry = new ActiveSessionRegistry();
+  const rateLimiter = new LoginRateLimiter();
+
+  const adminPw = await hashPassword('AdminPass_2026!');
+  const userPw = await hashPassword('UserPass_2026!');
+  repo.createUser({ id: 'u_admin', username: 'admin', passwordHash: adminPw, role: 'admin', workspacePath: path.join(wsDir, 'u_admin') });
+  repo.createUser({ id: 'u_alice', username: 'alice', passwordHash: userPw, role: 'user', workspacePath: path.join(wsDir, 'u_alice') });
+
+  const middleware = createHttpMiddleware({ config, repo, rateLimiter, registry, protocol: () => 'http:' });
+  const server = http.createServer((req, res) => {
+    void middleware(req, res, async () => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('DSH_HOME_OK');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Unauthenticated API returns 401
+    const unauthApi = await fetch(`${base}/api/session/list`);
+    assert.equal(unauthApi.status, 401);
+
+    // 2. Unauthenticated page redirects to /auth/login
+    const unauthPage = await fetch(`${base}/`, { redirect: 'manual' });
+    assert.equal(unauthPage.status, 302);
+    assert.match(unauthPage.headers.get('location') ?? '', /^\/auth\/login/);
+
+    // 3. Login as alice sets HttpOnly Cookie
+    const loginRes = await fetch(`${base}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'UserPass_2026!' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Lax/i);
+    const cookieVal = parseCookie(setCookie.split(';')[0], 'dsh_session');
+    assert.ok(cookieVal);
+    const aliceCookie = `dsh_session=${cookieVal}`;
+
+    // 4. Alice blocked from /admin/api/* and /api/pluginManager/install
+    assert.equal((await fetch(`${base}/admin/api/users`, { headers: { Cookie: aliceCookie } })).status, 403);
+    assert.equal((await fetch(`${base}/api/pluginManager/install`, { method: 'POST', headers: { Cookie: aliceCookie } })).status, 403);
+
+    // 5. Controlled upload & download
+    const up = await fetch(`${base}/files/upload?filename=hello.txt`, {
+      method: 'POST',
+      headers: { Cookie: aliceCookie },
+      body: 'hello sandbox',
+    });
+    assert.equal(up.status, 201);
+    const dl = await fetch(`${base}/files/download?filename=hello.txt`, { headers: { Cookie: aliceCookie } });
+    assert.equal(dl.status, 200);
+    assert.equal(await dl.text(), 'hello sandbox');
+
+    // Path traversal filename rejected
+    assert.throws(() => sanitizeUploadFilename('../.credentials.yaml'));
+
+    // 6. Login as admin and kick alice -> alice cookie immediately invalidated!
+    const adminLogin = await fetch(`${base}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPass_2026!' }),
+    });
+    const adminSetCookie = adminLogin.headers.get('set-cookie') ?? '';
+    const adminCookie = `dsh_session=${parseCookie(adminSetCookie.split(';')[0], 'dsh_session')}`;
+
+    const kick = await fetch(`${base}/admin/api/users/u_alice/kick`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(kick.status, 200);
+    assert.equal((await fetch(`${base}/auth/me`, { headers: { Cookie: aliceCookie } })).status, 401);
+
+    // 7. Admin creates regular user with default base plugins, then deletes it
+    const createRes = await fetch(`${base}/admin/api/users`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'charlie',
+        password: 'CharliePass_2026!',
+        role: 'user',
+        defaultPlugins: ['tool-todo', 'user-questions'],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdBody = (await createRes.json()) as { user: { id: string }; pluginGrants: Array<{ pluginId: string }> };
+    assert.deepEqual(createdBody.pluginGrants.map((g) => g.pluginId).sort(), ['tool-todo', 'user-questions']);
+
+    const delRes = await fetch(`${base}/admin/api/users/${createdBody.user.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(repo.getUserById(createdBody.user.id), undefined);
+
+    // Admin cannot delete self
+    assert.equal((await fetch(`${base}/admin/api/users/u_admin`, { method: 'DELETE', headers: { Cookie: adminCookie } })).status, 400);
+
+    // Cookie builder & plugin risk classifier checks
+    assert.match(buildSessionCookie('dsh_session', 'tok', 60, true), /Secure/);
+    const blockedPlugin = classifyPluginRisk({ id: 'plugin-manager', name: 'Plugin Manager' });
+    assert.equal(blockedPlugin.riskLevel, 'blocked');
+    assert.equal(blockedPlugin.grantable, false);
+
+    const basePlugin = classifyPluginRisk({ id: 'tool-todo', name: 'tool-todo' });
+    assert.equal(basePlugin.category, 'base');
+    assert.equal(basePlugin.recommended, true);
+
+    const sbxPlugin = classifyPluginRisk({ id: 'tool-bash', name: 'tool-bash' });
+    assert.equal(sbxPlugin.category, 'sandbox');
+    assert.equal(sbxPlugin.riskLevel, 'sandbox');
+
+    const internalPlugin = classifyPluginRisk({ id: 'ui-react', name: 'ui-react', moduleName: '@deepseek-ai/dsh-client-ui-react' });
+    assert.equal(internalPlugin.category, 'system-internal');
+    assert.equal(internalPlugin.grantable, false);
+
+    assert.equal(classifyPluginRisk({ id: 'dsh-mcp-local', name: 'Local MCP' }).riskLevel, 'dangerous-local');
+    assert.equal(classifyPluginRisk({ id: 'web-search', name: 'Search' }).riskLevel, 'http');
+    assert.equal(classifyPluginRisk({ id: 'note-helper', name: 'Notes', moduleName: 'note-helper' }).category, 'extension');
+
+    // Server-side hard-blocked plugin grant rejection (400)
+    const blockGrantRes = await fetch(`${base}/admin/api/users/u_alice/plugins`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grants: [{ pluginId: 'plugin-manager', allowedTools: '*' }] }),
+    });
+    assert.equal(blockGrantRes.status, 400);
+
+    // Preset grant application
+    const presetRes = await fetch(`${base}/admin/api/users/u_alice/default-grants`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: 'sandbox-dev' }),
+    });
+    assert.equal(presetRes.status, 200);
+    const presetBody = (await presetRes.json()) as { grants: Array<{ pluginId: string }> };
+    assert.ok(presetBody.grants.some((g) => g.pluginId === 'tool-bash'));
+    assert.ok(presetBody.grants.some((g) => g.pluginId === 'tool-todo'));
+  } finally {
+    server.close();
+    repo.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('client bundle registers via window.__ModuleLoader__.load and exposes apply/inject/name', () => {
+  const bundlePath = path.resolve(process.cwd(), 'dist/client.bundle.js');
+  const code = fs.readFileSync(bundlePath, 'utf8');
+  let registered: { id: string; factory: () => Record<string, unknown> } | undefined;
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(reg: { id: string; factory: () => Record<string, unknown> }) {
+        registered = reg;
+      },
+    },
+  };
+  const fn = new Function('window', code) as (w: typeof fakeWindow) => void;
+  fn(fakeWindow);
+  assert.ok(registered, 'bundle did not call __ModuleLoader__.load');
+  assert.equal(registered.id, 'dsh-plugin-multiuser');
+  const mod = registered.factory();
+  assert.equal(mod.name, 'dsh-plugin-multiuser-client');
+  assert.equal(typeof mod.apply, 'function');
+  assert.ok(Array.isArray(mod.inject));
+  assert.equal(typeof mod.openAdminPanel, 'function');
+  assert.equal(typeof mod.openPasswordModal, 'function');
+});
+
+test('per-user cloud/sandbox workspace auto-provisioning, binding & session ACL auto-claim', async () => {
+  const dir = makeTempDir('dsh-mu-ws-');
+  const repo = new MultiuserRepository(':memory:');
+  const quota = new QuotaGuard(repo);
+  const wsService = new UserWorkspaceService(repo);
+  const createdWorkspaces = new Map<string, { id: string; path: string; title: string; sessionIds: string[] }>();
+
+  wsService.attachRegistry({
+    async create(dirPath: string, title?: string) {
+      const existing = [...createdWorkspaces.values()].find((w) => w.path === dirPath);
+      if (existing) return existing;
+      const ws = {
+        id: `ws_${createdWorkspaces.size + 1}`,
+        path: dirPath,
+        title: title ?? path.basename(dirPath),
+        sessionIds: [],
+      };
+      createdWorkspaces.set(ws.id, ws);
+      return ws;
+    },
+    list() {
+      return [...createdWorkspaces.values()];
+    },
+    get(id: string) {
+      return createdWorkspaces.get(id);
+    },
+  });
+
+  try {
+    const pw = await hashPassword('UserPass123!');
+    const alice = repo.createUser({
+      id: 'u_alice',
+      username: 'alice',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: path.join(dir, 'ws', 'u_alice'),
+    });
+    const bob = repo.createUser({
+      id: 'u_bob',
+      username: 'bob',
+      passwordHash: pw,
+      role: 'user',
+      workspacePath: path.join(dir, 'ws', 'u_bob'),
+    });
+    repo.replaceModelGrants(alice.id, [{ providerId: 'deepseek-official', modelId: 'deepseek-chat', isDefault: true }]);
+
+    const count = await wsService.ensureAllUsers();
+    assert.equal(count, 2);
+
+    const aliceWsId = wsService.getWorkspaceId(alice.id);
+    const bobWsId = wsService.getWorkspaceId(bob.id);
+    assert.ok(aliceWsId && bobWsId && aliceWsId !== bobWsId);
+
+    // RBAC policy binds ONLY alice's own cloud workspace and allows session/create + workspace/follow
+    const policy = createMultiuserRemoteAccessPolicy(repo, quota, wsService);
+    const alicePeer = makeFakePeer({ kind: 'dsh-user', userId: alice.id, username: 'alice', role: 'user' });
+    const bindings = policy.bindings(alicePeer.principal);
+    const wsBinding = bindings.find((b) => b.resource.kind === 'workspace');
+    assert.ok(wsBinding);
+    assert.equal(wsBinding.resource.id, aliceWsId);
+    assert.ok(wsBinding.role.actions.includes('workspace/follow'));
+    assert.ok(wsBinding.role.actions.includes('session/create'));
+    assert.equal(wsBinding.role.actions.includes('workspace/create'), false);
+    assert.equal(wsBinding.role.actions.includes('workspace/delete'), false);
+    assert.equal(wsBinding.role.actions.includes('workspace/initializeDefault'), false);
+
+    // Auto-claim newly created session by cwd inside alice's workspace
+    const claimed = wsService.claimSessionIfOwnedByCwd('sess_new_a', path.join(dir, 'ws', 'u_alice'));
+    assert.equal(claimed, alice.id);
+    assert.equal(repo.getSessionOwner('sess_new_a'), alice.id);
+
+    // applyAgentGuard also auto-claims & enforces session/selectModel whitelist
+    let invalidatedUser = '';
+    const res = await applyAgentGuard(
+      {
+        sessionId: 'sess_new_a2',
+        session: { meta: { cwd: path.join(dir, 'ws', 'u_alice', 'subdir') } },
+        tools: { list: () => [{ name: 'plugin_manager', pluginId: 'core' }], unregister: () => {} },
+      },
+      {
+        repo,
+        sandboxEnabled: false,
+        resolveOwnerByCwd: (cwd) => wsService.findUserIdByCwd(cwd),
+        onSessionClaimed: (uid) => { invalidatedUser = uid; },
+      },
+    );
+    assert.equal(res.ownerUserId, alice.id);
+    assert.equal(invalidatedUser, alice.id);
+    assert.equal(repo.getSessionOwner('sess_new_a2'), alice.id);
+
+    // session/selectModel checks model whitelist
+    assert.equal(evaluateRpcAccess({
+      endpoint: 'session/selectModel',
+      payload: { sessionId: 'sess_new_a', providerId: 'openai', modelId: 'gpt-4o' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    }).allow, false);
+    assert.equal(evaluateRpcAccess({
+      endpoint: 'session/selectModel',
+      payload: { sessionId: 'sess_new_a', providerId: 'deepseek-official', modelId: 'deepseek-chat' },
+      peer: alicePeer, repo, quotaGuard: quota,
+    }).allow, true);
+  } finally {
+    repo.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,36 @@
+# DeepSeek Harness Per-User Container Sandbox Image
+# Security baseline: non-root UID/GID 1000:1000, read-only rootfs friendly, minimal CLI tools.
+FROM node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      curl \
+      findutils \
+      git \
+      grep \
+      jq \
+      python3 \
+      python3-venv \
+      ripgrep \
+      sed \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ensure UID/GID 1000 exists with writable /workspace mountpoint
+RUN groupadd -g 1000 sandbox || true \
+    && useradd -u 1000 -g 1000 -m -d /workspace -s /bin/bash sandbox || true \
+    && mkdir -p /workspace /opt/dsh-daemon \
+    && chown 1000:1000 /workspace
+
+# Optional: COPY prebuilt DSH exec-host daemon into /opt/dsh-daemon/daemon.js
+# COPY daemon.js /opt/dsh-daemon/daemon.js
+
+USER 1000:1000
+WORKDIR /workspace
+
+ENV HOME=/workspace \
+    TMPDIR=/tmp \
+    NO_COLOR=1
+
+CMD ["sleep", "infinity"]

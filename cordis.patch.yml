@@ -1,0 +1,30 @@
+# dsh-plugin-multiuser bundle patch
+# 挂载到 DeepSeek Harness Web Profile:
+#   dsh plugin --profile web add /path/to/dsh-plugin-multiuser
+#
+# 安全提示：在生产多用户 Web 部署中，请同时禁用默认的单用户 token 认证插件，
+# 避免无密码 `?token=` URL 绕过多用户登录体系。
+
+- insert:
+    - id: multiuser-auth
+      name: dsh-plugin-multiuser
+      config:
+        # 优先从环境变量读取；显式配置会覆盖环境变量默认值
+        cookieName: dsh_session
+        sessionTtlHours: 168
+        cookieSecure: auto
+        failClosed: true
+        # 默认由环境变量 DSH_SANDBOX_ENABLED / DSH_SANDBOX_RUNTIME / DSH_SANDBOX_IMAGE /
+        # DSH_SANDBOX_IDLE_TIMEOUT_MIN / DSH_SANDBOX_NETWORK_MODE 控制，也可在此显式覆盖：
+        # sandboxEnabled: false
+        # sandboxRuntime: podman
+        # sandboxImage: dsh-user-sandbox:latest
+        # sandboxIdleTimeoutMin: 30
+        # sandboxNetworkMode: none
+        rateLimitWindowMs: 300000
+        rateLimitMaxAttempts: 5
+        rateLimitLockMs: 900000
+
+# 生产多用户部署建议取消以下注释以禁用单用户 token 认证（避免绕过多用户 Cookie 登录）：
+# - id: authentication-token
+#   disabled: true
