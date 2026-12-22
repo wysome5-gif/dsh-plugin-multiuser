@@ -84,7 +84,28 @@ npm run build
 npm test
 ```
 
-### 2. 构建普通用户沙箱镜像（Phase 2 Linux 生产环境）
+### 2. 获取普通用户沙箱镜像（Phase 2 Linux 生产环境）
+
+#### 方式 A：直接拉取预构建镜像（推荐，零 build）
+
+```bash
+# Docker
+docker pull ghcr.io/wysome5-gif/dsh-user-sandbox:latest
+
+# 或 Rootless Podman
+podman pull ghcr.io/wysome5-gif/dsh-user-sandbox:latest
+```
+
+启动 `dsh web` 时指定：
+
+```bash
+DSH_SANDBOX_ENABLED=true \
+DSH_SANDBOX_RUNTIME=docker \
+DSH_SANDBOX_IMAGE=ghcr.io/wysome5-gif/dsh-user-sandbox:latest \
+dsh web
+```
+
+#### 方式 B：本地自行构建
 
 ```bash
 # 推荐 Rootless Podman
