@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   ActiveSessionRegistry,
   DEFAULT_BASE_PLUGIN_GRANTS,
+  FirstRunSetupManager,
   LoginRateLimiter,
   MultiuserRepository,
   QuotaGuard,
@@ -22,6 +23,8 @@ import {
   createMultiuserRemoteAccessPolicy,
   createSandboxToolGuards,
   ensureDefaultPluginGrants,
+  ensureSessionKey,
+  ensureUserDirectories,
   evaluateRpcAccess,
   evaluateToolPermission,
   filterModelCatalogForUser,
@@ -30,9 +33,11 @@ import {
   parseCookie,
   redactSecrets,
   resolveConfig,
+  resolveSafeUserPath,
   sanitizeUploadFilename,
   translatePathToContainer,
   validatePasswordStrength,
+  validateUserId,
   verifyPassword,
 } from '../host/index.js';
 import type { DshPeerScope } from '../host/types/dsh-ambient.js';
@@ -515,24 +520,39 @@ test('HTTP auth middleware: unauthenticated 401/redirect, login cookie, admin RB
     // Cookie builder & plugin risk classifier checks
     assert.match(buildSessionCookie('dsh_session', 'tok', 60, true), /Secure/);
     const blockedPlugin = classifyPluginRisk({ id: 'plugin-manager', name: 'Plugin Manager' });
-    assert.equal(blockedPlugin.riskLevel, 'blocked');
+    assert.equal(blockedPlugin.layer, 'admin_only');
+    assert.equal(blockedPlugin.riskLevel, 'forbidden');
     assert.equal(blockedPlugin.grantable, false);
 
     const basePlugin = classifyPluginRisk({ id: 'tool-todo', name: 'tool-todo' });
-    assert.equal(basePlugin.category, 'base');
+    assert.equal(basePlugin.layer, 'business');
+    assert.equal(basePlugin.group, 'basic_chat');
+    assert.equal(basePlugin.riskLevel, 'safe');
     assert.equal(basePlugin.recommended, true);
 
     const sbxPlugin = classifyPluginRisk({ id: 'tool-bash', name: 'tool-bash' });
-    assert.equal(sbxPlugin.category, 'sandbox');
-    assert.equal(sbxPlugin.riskLevel, 'sandbox');
+    assert.equal(sbxPlugin.layer, 'business');
+    assert.equal(sbxPlugin.group, 'sandbox_exec');
+    assert.equal(sbxPlugin.riskLevel, 'safe');
 
     const internalPlugin = classifyPluginRisk({ id: 'ui-react', name: 'ui-react', moduleName: '@deepseek-ai/dsh-client-ui-react' });
-    assert.equal(internalPlugin.category, 'system-internal');
+    assert.equal(internalPlugin.layer, 'system_core');
     assert.equal(internalPlugin.grantable, false);
 
-    assert.equal(classifyPluginRisk({ id: 'dsh-mcp-local', name: 'Local MCP' }).riskLevel, 'dangerous-local');
-    assert.equal(classifyPluginRisk({ id: 'web-search', name: 'Search' }).riskLevel, 'http');
-    assert.equal(classifyPluginRisk({ id: 'note-helper', name: 'Notes', moduleName: 'note-helper' }).category, 'extension');
+    const mcpPlugin = classifyPluginRisk({ id: 'dsh-mcp-local', name: 'Local MCP' });
+    assert.equal(mcpPlugin.layer, 'business');
+    assert.equal(mcpPlugin.group, 'third_party_mcp');
+    assert.equal(mcpPlugin.riskLevel, 'unverified');
+
+    const webPlugin = classifyPluginRisk({ id: 'web-search', name: 'Search' });
+    assert.equal(webPlugin.layer, 'business');
+    assert.equal(webPlugin.group, 'network_web');
+    assert.equal(webPlugin.riskLevel, 'network');
+
+    const unknownPlugin = classifyPluginRisk({ id: 'note-helper', name: 'Notes', moduleName: 'note-helper' });
+    assert.equal(unknownPlugin.layer, 'business');
+    assert.equal(unknownPlugin.group, 'unclassified');
+    assert.equal(unknownPlugin.riskLevel, 'unverified');
 
     // Server-side hard-blocked plugin grant rejection (400)
     const blockGrantRes = await fetch(`${base}/admin/api/users/u_alice/plugins`, {
@@ -870,5 +890,194 @@ test('tools/execute sandbox interceptor routes regular users strictly to contain
     assert.equal(execLocked.error?.code, 'SANDBOX_UNAVAILABLE');
   } finally {
     repo.close();
+  }
+});
+
+test('session key auto-generation, 0600 permissions, reuse, and env override', () => {
+  const dir = makeTempDir('dsh-mu-key-');
+  try {
+    // 1. First call auto-generates 64-char hex key with 0600 mode
+    const first = ensureSessionKey(dir);
+    assert.equal(first.source, 'generated');
+    assert.match(first.key, /^[0-9a-f]{64}$/);
+    const expectedPath = path.join(dir, 'secrets', 'session.key');
+    assert.equal(first.path, expectedPath);
+    assert.equal(fs.statSync(expectedPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(expectedPath)).mode & 0o777, 0o700);
+
+    // 2. Second call reuses the exact same persisted key
+    const second = ensureSessionKey(dir);
+    assert.equal(second.source, 'file');
+    assert.equal(second.key, first.key);
+
+    // 3. Explicit env override takes precedence without clobbering disk key
+    const overridden = ensureSessionKey(dir, 'explicit-env-secret-key-12345');
+    assert.equal(overridden.source, 'env');
+    assert.equal(overridden.key, 'explicit-env-secret-key-12345');
+    assert.equal(fs.readFileSync(expectedPath, 'utf8').trim(), first.key);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('user directory isolation, strict userId validation, path traversal and symlink blocking', () => {
+  const dir = makeTempDir('dsh-mu-dirs-');
+  const usersDir = path.join(dir, 'users');
+  const outsideFile = path.join(dir, 'secret.txt');
+  const outsideDir = path.join(dir, 'outside');
+  fs.writeFileSync(outsideFile, 'TOP_SECRET', 'utf8');
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  try {
+    // 1. Strict userId validation
+    for (const badId of ['..', 'a/b', 'a\\b', 'ab', 'a'.repeat(33), 'bad user', 'u_1..2', 'u_1\0x']) {
+      assert.throws(() => validateUserId(badId), `expected bad userId rejected: ${badId}`);
+    }
+    assert.equal(validateUserId('u_alice-01'), 'u_alice-01');
+
+    // 2. ensureUserDirectories creates workspace/uploads/tmp with 0700 and lazy venv/
+    const dirs = ensureUserDirectories(usersDir, 'u_alice');
+    assert.equal(fs.existsSync(dirs.workspaceDir), true);
+    assert.equal(fs.existsSync(dirs.uploadsDir), true);
+    assert.equal(fs.existsSync(dirs.tmpDir), true);
+    assert.equal(fs.existsSync(dirs.venvDir), false, 'venv should be created lazily');
+    assert.equal(fs.statSync(dirs.workspaceDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(dirs.tmpDir).mode & 0o777, 0o700);
+
+    // 3. Valid relative paths resolve safely inside workspace
+    const safeNew = resolveSafeUserPath(usersDir, 'u_alice', 'notes/todo.md');
+    const wsReal = fs.realpathSync(dirs.workspaceDir);
+    assert.equal(safeNew, path.join(wsReal, 'notes', 'todo.md'));
+
+    // 4. Block ../ traversal, absolute paths, and NUL bytes
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', '../tmp/x'));
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', 'a/../../secret.txt'));
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', outsideFile));
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', 'foo\0bar'));
+
+    // 5. Block symlink file pointing outside workspace
+    const badFileLink = path.join(dirs.workspaceDir, 'leak.txt');
+    fs.symlinkSync(outsideFile, badFileLink);
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', 'leak.txt'));
+
+    // 6. Block symlink directory pointing outside (both existing and non-existent target inside)
+    const badDirLink = path.join(dirs.workspaceDir, 'escape_dir');
+    fs.symlinkSync(outsideDir, badDirLink);
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', 'escape_dir/new_file.txt'));
+
+    // 7. Block dangling symlink
+    const danglingLink = path.join(dirs.workspaceDir, 'dangling');
+    fs.symlinkSync(path.join(dir, 'does_not_exist'), danglingLink);
+    assert.throws(() => resolveSafeUserPath(usersDir, 'u_alice', 'dangling/child.txt'));
+
+    // 8. Explicit venv lookup lazily creates venv/
+    const venvPath = resolveSafeUserPath(usersDir, 'u_alice', 'bin/python', 'venv');
+    assert.equal(fs.existsSync(dirs.venvDir), true);
+    assert.ok(venvPath.startsWith(fs.realpathSync(dirs.venvDir) + path.sep));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('first-run setup wizard initializes admin once and blocks replay', async () => {
+  const dir = makeTempDir('dsh-mu-setup-');
+  const config = resolveConfig({
+    dataDir: dir,
+    cookieSecure: 'false',
+    sandboxEnabled: false,
+  });
+  const repo = new MultiuserRepository(config.dbPath);
+  const setupManager = new FirstRunSetupManager(repo);
+  const rateLimiter = new LoginRateLimiter();
+  const registry = new ActiveSessionRegistry();
+  const sessionKey = ensureSessionKey(config.dataDir).key;
+
+  const middleware = createHttpMiddleware({
+    config,
+    repo,
+    rateLimiter,
+    registry,
+    sessionKey,
+    setupManager,
+    protocol: () => 'http:',
+  });
+  const server = http.createServer((req, res) => {
+    void middleware(req, res, async () => {
+      res.writeHead(200);
+      res.end('OK');
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Starts uninitialized with an 8-char setupCode in memory
+    const code = setupManager.getSetupCode();
+    assert.ok(code && code.length === 8);
+
+    const statusBefore = await fetch(`${base}/api/setup/status`);
+    assert.equal(statusBefore.status, 200);
+    assert.deepEqual(await statusBefore.json(), { initialized: false });
+
+    // 2. Unauthenticated root and /auth/login redirect to /setup
+    const rootRes = await fetch(`${base}/`, { redirect: 'manual' });
+    assert.equal(rootRes.status, 302);
+    assert.equal(rootRes.headers.get('location'), '/setup');
+
+    const loginRedirect = await fetch(`${base}/auth/login`, { redirect: 'manual' });
+    assert.equal(loginRedirect.status, 302);
+    assert.equal(loginRedirect.headers.get('location'), '/setup');
+
+    // 3. Wrong setupCode returns 403
+    const badCodeRes = await fetch(`${base}/api/setup/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupCode: 'WRONGCOD', username: 'rootadmin', password: 'StrongPassword123!' }),
+    });
+    assert.equal(badCodeRes.status, 403);
+
+    // 4. Valid code + weak password returns 400 (code still valid)
+    const weakPwRes = await fetch(`${base}/api/setup/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupCode: code, username: 'rootadmin', password: 'short' }),
+    });
+    assert.equal(weakPwRes.status, 400);
+
+    // 5. Valid setup creates admin, initializes user dirs, issues cookie, destroys code
+    const okRes = await fetch(`${base}/api/setup/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupCode: code, username: 'rootadmin', password: 'StrongPassword123!' }),
+    });
+    assert.equal(okRes.status, 201);
+    const setCookie = okRes.headers.get('set-cookie') ?? '';
+    assert.match(setCookie, /dsh_session=/);
+    assert.equal(setupManager.getSetupCode(), null, 'setupCode MUST be wiped from memory');
+    assert.equal(fs.existsSync(path.join(config.usersDir, 'u_admin', 'workspace')), true);
+    assert.equal(fs.existsSync(path.join(config.usersDir, 'u_admin', 'tmp')), true);
+
+    // 6. Status is now initialized and replay returns 403
+    const statusAfter = await fetch(`${base}/api/setup/status`);
+    assert.deepEqual(await statusAfter.json(), { initialized: true });
+
+    const replayRes = await fetch(`${base}/api/setup/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupCode: code, username: 'eviladmin', password: 'EvilPassword123!' }),
+    });
+    assert.equal(replayRes.status, 403);
+
+    // 7. Issued session cookie works on /auth/me (proving HMAC sessionKey wiring)
+    const adminCookie = `dsh_session=${parseCookie(setCookie.split(';')[0], 'dsh_session')}`;
+    const meRes = await fetch(`${base}/auth/me`, { headers: { Cookie: adminCookie } });
+    assert.equal(meRes.status, 200);
+  } finally {
+    server.close();
+    repo.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

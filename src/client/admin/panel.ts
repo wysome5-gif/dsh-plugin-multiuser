@@ -1,12 +1,5 @@
-import type {
-  AuditLogRecord,
-  CatalogModelInfo,
-  DailyUsageRecord,
-  InstalledPluginInfo,
-  ModelGrant,
-  PluginGrant,
-  PublicUser,
-} from '../../shared/types.js';
+import { humanizePluginId, resolveLocalizedText } from '../../shared/localize.js';
+import type { AuditLogRecord, BusinessPluginGroup, CatalogModelInfo, DailyUsageRecord, InstalledPluginInfo, ModelGrant, PluginGrant, PublicUser } from '../../shared/types.js';
 
 interface AdminUserView extends PublicUser {
   usageToday: DailyUsageRecord;
@@ -335,51 +328,198 @@ export function openAdminPanel(): void {
       return;
     }
 
+    const safeText = (input: unknown, fallback = ''): string => resolveLocalizedText(input, fallback);
+    const makeBadge = (text: string, bg: string, fg: string): HTMLSpanElement =>
+      el('span', `font-size:11px;padding:2px 7px;border-radius:999px;background:${bg};color:${fg};font-weight:500;white-space:nowrap;`, text);
+
+    // ---- 1. Admin Role Friendly View (never show "已授权 0 项" or unchecked list) ----
+    if (targetUser.role === 'admin') {
+      const topBar = el('div', 'display:flex;align-items:center;gap:10px;margin-bottom:18px;');
+      const picker = renderUserPicker(() => { void renderPluginsTab(); });
+      picker.style.marginBottom = '0';
+      topBar.appendChild(picker);
+
+      const adminCard = el(
+        'div',
+        'padding:24px;border-radius:12px;border:1px solid #bfdbfe;background:#eff6ff;display:flex;flex-direction:column;gap:10px;',
+      );
+      adminCard.appendChild(
+        el('div', 'font-size:16px;font-weight:600;color:#1e3a8a;', '管理员默认拥有全部业务与系统权限，无需单独配置授权'),
+      );
+      adminCard.appendChild(
+        el('div', 'font-size:13px;color:#334155;line-height:1.6;', `当前选中的用户「${targetUser.username}」为管理员角色（admin），自动具备所有业务插件、联网工具与宿主机管理权限。请切换至普通成员以配置插件与能力权限。`),
+      );
+      const firstMember = users.find((u) => u.role === 'user');
+      if (firstMember) {
+        const jumpBtn = makeBtn(`切换至普通成员：${firstMember.username}`, 'primary');
+        jumpBtn.style.alignSelf = 'flex-start';
+        jumpBtn.addEventListener('click', () => {
+          selectedUserId = firstMember.id;
+          void renderPluginsTab();
+        });
+        adminCard.appendChild(jumpBtn);
+      }
+      content.append(topBar, adminCard);
+      return;
+    }
+
+    // ---- 2. Separate plugins into strict 3 layers ----
+    const businessPlugins = plugins.filter((p) => p.layer === 'business');
+    const adminOnlyPlugins = plugins.filter((p) => p.layer === 'admin_only');
+    const systemCorePlugins = plugins.filter((p) => p.layer === 'system_core');
+    const unclassifiedPlugins = businessPlugins.filter((p) => p.group === 'unclassified');
+
     // Working copy of grants for this user (pluginId -> '*' | string[])
     const workingGrants = new Map<string, '*' | string[]>();
     for (const g of targetUser.pluginGrants) {
       workingGrants.set(g.pluginId, g.allowedTools === '*' ? '*' : [...g.allowedTools]);
     }
 
-    type CategoryFilter = 'all' | 'base' | 'sandbox' | 'extension' | 'dangerous';
+    const groupDefs: Array<{
+      id: Exclude<BusinessPluginGroup, 'unclassified'>;
+      title: string;
+      desc: string;
+      badge: string;
+      badgeBg: string;
+      badgeFg: string;
+      warning?: string;
+    }> = [
+      {
+        id: 'basic_chat',
+        title: '基础对话能力',
+        desc: '待办清单、目标追踪、互动追问与只读技能调用（纯会话态）',
+        badge: '低风险',
+        badgeBg: '#dcfce7',
+        badgeFg: '#166534',
+      },
+      {
+        id: 'sandbox_exec',
+        title: '沙箱文件与脚本执行',
+        desc: '在用户隔离沙箱（Bubblewrap / Landlock）内读写文件、搜索代码、运行脚本',
+        badge: '沙箱内隔离',
+        badgeBg: '#dbeafe',
+        badgeFg: '#1e40af',
+      },
+      {
+        id: 'network_web',
+        title: '联网检索与网页访问',
+        desc: '公网搜索、网页抓取及外部在线文档查询',
+        badge: '联网风险',
+        badgeBg: '#fef3c7',
+        badgeFg: '#92400e',
+        warning: '提示：会发起外部 HTTP/HTTPS 请求，建议配合出口代理与内网黑名单防止 SSRF。',
+      },
+      {
+        id: 'third_party_mcp',
+        title: '第三方扩展与 MCP',
+        desc: '经管理员确认后的外部 MCP 服务与第三方扩展插件',
+        badge: '待确认',
+        badgeBg: '#ffedd5',
+        badgeFg: '#9a3412',
+      },
+    ];
+
+    type FilterId = 'all' | BusinessPluginGroup | 'admin_only';
     let searchQuery = '';
-    let categoryFilter: CategoryFilter = 'all';
-    let showSystemInternal = false;
+    let activeFilter: FilterId = 'all';
+    let advancedOpen = false;
     let dirty = false;
 
-    const categoryMeta: Record<
-      'base' | 'sandbox' | 'extension' | 'dangerous' | 'system-internal',
-      { title: string; desc: string }
-    > = {
-      base: { title: '基础对话工具', desc: '安全无宿主机访问，推荐默认授予普通用户' },
-      sandbox: { title: '沙箱执行与文件工具', desc: '依赖 Per-User 容器沙箱；Phase 1 关闭沙箱时自动剥离' },
-      extension: { title: '联网检索与第三方扩展', desc: '按需授权；HTTP 类插件建议配合出口代理防止内网 SSRF' },
-      dangerous: { title: '高危本地与系统控制面', desc: '高危本地插件勾选需二次确认；系统控制面组件硬编码禁授' },
-      'system-internal': { title: '系统底层框架 / UI 组件', desc: 'DSH 内部基础设施组件，默认隐藏且无需单独授权' },
+    const getGrantableInGroup = (group: BusinessPluginGroup): InstalledPluginInfo[] =>
+      businessPlugins.filter((p) => p.group === group && p.grantable);
+
+    const riskBadgeFor = (risk: InstalledPluginInfo['riskLevel']): HTMLSpanElement => {
+      if (risk === 'safe') return makeBadge('低风险', '#dcfce7', '#166534');
+      if (risk === 'network') return makeBadge('联网风险', '#fef3c7', '#92400e');
+      if (risk === 'forbidden') return makeBadge('高危禁授', '#fee2e2', '#991b1b');
+      return makeBadge('待确认', '#ffedd5', '#9a3412');
     };
 
-    const internalCount = plugins.filter((p) => p.category === 'system-internal').length;
+    const openSystemCoreModal = (): void => {
+      const prevModal = document.getElementById('dsh-mu-syscore-modal');
+      if (prevModal) prevModal.remove();
 
-    // 1. Top Bar: user picker + live stats + search
-    const topBar = el('div', 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;');
+      const modalOverlay = el(
+        'div',
+        'position:fixed;inset:0;z-index:2147482950;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;padding:24px;',
+      );
+      modalOverlay.id = 'dsh-mu-syscore-modal';
+      const box = el(
+        'div',
+        'width:100%;max-width:760px;max-height:78vh;background:#fff;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(15,23,42,.3);',
+      );
+      const head = el('div', 'display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #e2e8f0;');
+      head.appendChild(el('div', 'font-size:15px;font-weight:600;color:#0f172a;', `宿主自动托管的底层系统组件（只读，共 ${systemCorePlugins.length} 项）`));
+      const xBtn = makeBtn('关闭', 'default');
+      xBtn.addEventListener('click', () => modalOverlay.remove());
+      head.appendChild(xBtn);
+
+      const searchRow = el('div', 'padding:10px 18px;border-bottom:1px solid #f1f5f9;background:#f8fafc;');
+      const sysSearch = el('input', 'width:100%;box-sizing:border-box;padding:7px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px;');
+      sysSearch.placeholder = '按名称、ID 或模块名排查底层组件...';
+      searchRow.appendChild(sysSearch);
+
+      const body = el('div', 'flex:1;overflow:auto;padding:12px 18px;display:flex;flex-direction:column;gap:8px;');
+      const renderSysRows = (): void => {
+        body.replaceChildren();
+        const q = sysSearch.value.trim().toLowerCase();
+        const matched = systemCorePlugins.filter((p) => {
+          if (!q) return true;
+          return `${p.id} ${p.name} ${p.moduleName ?? ''} ${p.description ?? ''}`.toLowerCase().includes(q);
+        });
+        if (matched.length === 0) {
+          body.appendChild(el('p', 'font-size:13px;color:#64748b;', '未找到匹配的底层系统组件。'));
+          return;
+        }
+        for (const p of matched) {
+          const r = el('div', 'display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;');
+          const l = el('div', 'min-width:0;flex:1;');
+          const titleLine = el('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:500;color:#0f172a;');
+          titleLine.appendChild(el('span', '', safeText(p.name, humanizePluginId(p.id) || p.id)));
+          titleLine.appendChild(el('code', 'font-size:11px;color:#64748b;background:#e2e8f0;padding:1px 5px;border-radius:4px;', p.id));
+          l.appendChild(titleLine);
+          const desc = safeText(p.description, p.moduleName ?? '');
+          if (desc) {
+            l.appendChild(el('div', 'font-size:11px;color:#64748b;margin-top:2px;', desc));
+          }
+          r.append(l, makeBadge(p.enabled === false ? '已禁用' : '宿主托管', '#e2e8f0', '#334155'));
+          body.appendChild(r);
+        }
+      };
+      sysSearch.addEventListener('input', renderSysRows);
+      renderSysRows();
+
+      box.append(head, searchRow, body);
+      modalOverlay.appendChild(box);
+      modalOverlay.addEventListener('click', (ev) => {
+        if (ev.target === modalOverlay) modalOverlay.remove();
+      });
+      document.body.appendChild(modalOverlay);
+    };
+
+    // ---- Top Header ----
+    const topBar = el('div', 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;');
     const leftTop = el('div', 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;');
     const picker = renderUserPicker(() => { void renderPluginsTab(); });
     picker.style.marginBottom = '0';
-    const countBadge = el('span', 'font-size:12px;padding:3px 9px;border-radius:999px;background:#eff6ff;color:#1d4ed8;font-weight:600;');
-    const dirtyBadge = el('span', 'display:none;font-size:12px;padding:3px 9px;border-radius:999px;background:#fef3c7;color:#b45309;font-weight:500;', '有未保存修改');
+    const countBadge = el('span', 'font-size:12px;padding:3px 10px;border-radius:999px;background:#eff6ff;color:#1d4ed8;font-weight:600;');
+    const dirtyBadge = el('span', 'display:none;font-size:12px;padding:3px 10px;border-radius:999px;background:#fef3c7;color:#b45309;font-weight:500;', '有未保存修改');
     leftTop.append(picker, countBadge, dirtyBadge);
+    const clearBtn = makeBtn('清空授权', 'default');
+    clearBtn.addEventListener('click', () => {
+      workingGrants.clear();
+      dirty = true;
+      renderAll();
+    });
+    topBar.append(leftTop, clearBtn);
 
-    const searchInput = el('input', 'padding:6px 11px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px;width:230px;');
-    searchInput.placeholder = '搜索插件名 / ID / 说明...';
-    topBar.append(leftTop, searchInput);
-
-    // 2. Preset Bar
-    const presetBar = el(
-      'div',
-      'display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:12px;',
-    );
-    presetBar.appendChild(el('span', 'font-size:12px;font-weight:600;color:#334155;', '快捷授权模板：'));
-
+    // ---- Quick Preset Cards ----
+    const presetRow = el('div', 'display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:16px;');
+    const presetDefs: Array<{ id: 'minimal' | 'sandbox-dev' | 'sandbox-full'; title: string; desc: string }> = [
+      { id: 'minimal', title: '纯对话基础包', desc: '仅开启基础对话能力，适合纯问答成员' },
+      { id: 'sandbox-dev', title: '沙箱开发包', desc: '基础对话 + 沙箱文件与脚本执行' },
+      { id: 'sandbox-full', title: '沙箱 + 联网办公', desc: '基础对话 + 沙箱执行 + 联网检索' },
+    ];
     const applyPreset = async (preset: 'minimal' | 'sandbox-dev' | 'sandbox-full', label: string): Promise<void> => {
       try {
         await apiJson(`/admin/api/users/${targetUser.id}/default-grants`, {
@@ -392,60 +532,91 @@ export function openAdminPanel(): void {
         notify((e as Error).message, true);
       }
     };
+    for (const def of presetDefs) {
+      const pCard = el(
+        'button',
+        'text-align:left;padding:12px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#f8fafc;cursor:pointer;display:flex;flex-direction:column;gap:4px;',
+      );
+      pCard.type = 'button';
+      pCard.append(
+        el('span', 'font-size:13px;font-weight:600;color:#0f172a;', def.title),
+        el('span', 'font-size:11px;color:#64748b;line-height:1.4;', def.desc),
+      );
+      pCard.addEventListener('mouseenter', () => {
+        pCard.style.borderColor = '#2563eb';
+        pCard.style.background = '#eff6ff';
+      });
+      pCard.addEventListener('mouseleave', () => {
+        pCard.style.borderColor = '#cbd5e1';
+        pCard.style.background = '#f8fafc';
+      });
+      pCard.addEventListener('click', () => { void applyPreset(def.id, def.title); });
+      presetRow.appendChild(pCard);
+    }
 
-    const pMinBtn = makeBtn('纯对话基础包 (3)', 'default');
-    pMinBtn.addEventListener('click', () => { void applyPreset('minimal', '纯对话基础包'); });
-    const pDevBtn = makeBtn('沙箱开发包 (8)', 'default');
-    pDevBtn.addEventListener('click', () => { void applyPreset('sandbox-dev', '沙箱开发包'); });
-    const pFullBtn = makeBtn('沙箱 + 联网办公 (11)', 'default');
-    pFullBtn.addEventListener('click', () => { void applyPreset('sandbox-full', '沙箱 + 联网办公'); });
-    const clearBtn = makeBtn('清空勾选', 'default');
-    clearBtn.addEventListener('click', () => {
-      workingGrants.clear();
-      dirty = true;
-      renderList();
-    });
-    presetBar.append(pMinBtn, pDevBtn, pFullBtn, clearBtn);
+    // ---- 4 Capability Switch Cards Container ----
+    const capsGrid = el('div', 'display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-bottom:18px;');
 
-    // 3. Category Filter Pills + Toggle System Internal
-    const filterRow = el('div', 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;');
+    // ---- Collapsible Advanced Section ----
+    const advToggleBtn = el(
+      'button',
+      'width:100%;text-align:left;padding:11px 14px;border-radius:10px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:space-between;',
+    );
+    advToggleBtn.type = 'button';
+    const advSection = el('div', 'display:none;flex-direction:column;gap:12px;margin-top:12px;padding-bottom:76px;');
+
+    const advToolbar = el('div', 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;');
+    const searchInput = el('input', 'padding:6px 11px;border-radius:8px;border:1px solid #cbd5e1;font-size:13px;width:270px;');
+    searchInput.placeholder = '搜索中文名 / 插件 ID / 说明 / Tool...';
+
     const pillGroup = el('div', 'display:flex;flex-wrap:wrap;gap:6px;');
-    const pillDefs: Array<{ id: CategoryFilter; label: string }> = [
+    const pillDefs: Array<{ id: FilterId; label: string }> = [
       { id: 'all', label: '全部业务插件' },
-      { id: 'base', label: '基础对话' },
-      { id: 'sandbox', label: '沙箱执行' },
-      { id: 'extension', label: '联网与第三方' },
-      { id: 'dangerous', label: '高危与禁授' },
+      { id: 'basic_chat', label: '基础对话' },
+      { id: 'sandbox_exec', label: '沙箱执行' },
+      { id: 'network_web', label: '联网访问' },
+      { id: 'third_party_mcp', label: '第三方扩展' },
+      { id: 'unclassified', label: `待审核 (${unclassifiedPlugins.length})` },
+      { id: 'admin_only', label: `高危禁授 (${adminOnlyPlugins.length})` },
     ];
-    const pillButtons = new Map<CategoryFilter, HTMLButtonElement>();
+    const pillButtons = new Map<FilterId, HTMLButtonElement>();
     for (const def of pillDefs) {
       const b = el('button', 'padding:5px 11px;border-radius:999px;border:1px solid #cbd5e1;font-size:12px;cursor:pointer;', def.label);
       b.type = 'button';
       b.addEventListener('click', () => {
-        categoryFilter = def.id;
-        renderList();
+        activeFilter = def.id;
+        renderAdvancedList();
       });
       pillButtons.set(def.id, b);
       pillGroup.appendChild(b);
     }
+    advToolbar.append(pillGroup, searchInput);
 
-    const sysToggleLbl = el('label', 'display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#64748b;cursor:pointer;');
-    const sysCb = document.createElement('input');
-    sysCb.type = 'checkbox';
-    sysCb.checked = showSystemInternal;
-    sysCb.addEventListener('change', () => {
-      showSystemInternal = sysCb.checked;
-      renderList();
+    const listContainer = el('div', 'display:flex;flex-direction:column;gap:8px;');
+
+    const sysCoreLinkWrap = el('div', 'padding-top:10px;border-top:1px dashed #cbd5e1;display:flex;justify-content:flex-start;');
+    const sysCoreBtn = el(
+      'button',
+      'background:none;border:none;color:#64748b;font-size:12px;cursor:pointer;text-decoration:underline;padding:4px 0;',
+      `查看宿主自动托管的底层系统组件 (${systemCorePlugins.length})`,
+    );
+    sysCoreBtn.type = 'button';
+    sysCoreBtn.addEventListener('click', openSystemCoreModal);
+    sysCoreLinkWrap.appendChild(sysCoreBtn);
+
+    advSection.append(advToolbar, listContainer, sysCoreLinkWrap);
+
+    advToggleBtn.addEventListener('click', () => {
+      advancedOpen = !advancedOpen;
+      advSection.style.display = advancedOpen ? 'flex' : 'none';
+      advToggleBtn.textContent = `${advancedOpen ? '▼' : '▶'} 高级：按具体插件微调（共 ${businessPlugins.length} 个业务插件）`;
+      if (advancedOpen) renderAdvancedList();
     });
-    sysToggleLbl.append(sysCb, el('span', '', `显示底层系统组件 (${internalCount})`));
-    filterRow.append(pillGroup, sysToggleLbl);
 
-    // 4. List Container + Sticky Bottom Save Bar
-    const listContainer = el('div', 'display:flex;flex-direction:column;gap:14px;padding-bottom:68px;');
-
+    // ---- Sticky Bottom Save Bar ----
     const stickyBar = el(
       'div',
-      'position:sticky;bottom:0;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;background:rgba(255,255,255,.95);border-top:1px solid #e2e8f0;backdrop-filter:blur(6px);margin:0 -22px -20px;',
+      'position:sticky;bottom:0;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;background:rgba(255,255,255,.96);border-top:1px solid #e2e8f0;backdrop-filter:blur(6px);margin:14px -22px -20px;',
     );
     const stickyInfo = el('span', 'font-size:12px;color:#475569;');
     const stickyActions = el('div', 'display:flex;gap:8px;');
@@ -472,36 +643,112 @@ export function openAdminPanel(): void {
     stickyActions.append(resetLocalBtn, saveBtn);
     stickyBar.append(stickyInfo, stickyActions);
 
-    const makeBadge = (text: string, bg: string, fg: string): HTMLSpanElement =>
-      el('span', `font-size:11px;padding:1px 7px;border-radius:999px;background:${bg};color:${fg};font-weight:500;`, text);
-
     const updateHeaderState = (): void => {
-      countBadge.textContent = `已授权 ${workingGrants.size} 项`;
+      countBadge.textContent = `已开启 ${workingGrants.size} 项业务插件`;
       dirtyBadge.style.display = dirty ? 'inline-block' : 'none';
-      stickyInfo.textContent =
-        targetUser.role === 'admin'
-          ? '管理员默认拥有全部权限，此授权配置仅对普通用户生效。'
-          : `当前为 ${targetUser.username} 勾选了 ${workingGrants.size} 项插件${dirty ? '（未保存）' : ''}`;
+      stickyInfo.textContent = `当前为 ${targetUser.username} 勾选了 ${workingGrants.size} 项插件${dirty ? '（未保存）' : ''}`;
+      advToggleBtn.textContent = `${advancedOpen ? '▼' : '▶'} 高级：按具体插件微调（共 ${businessPlugins.length} 个业务插件）`;
       for (const [id, btn] of pillButtons) {
-        btn.style.background = id === categoryFilter ? '#2563eb' : '#fff';
-        btn.style.color = id === categoryFilter ? '#fff' : '#334155';
-        btn.style.borderColor = id === categoryFilter ? '#2563eb' : '#cbd5e1';
+        btn.style.background = id === activeFilter ? '#2563eb' : '#fff';
+        btn.style.color = id === activeFilter ? '#fff' : '#334155';
+        btn.style.borderColor = id === activeFilter ? '#2563eb' : '#cbd5e1';
       }
     };
 
-    const renderList = (): void => {
+    const renderCapabilityCards = (): void => {
+      capsGrid.replaceChildren();
+      for (const def of groupDefs) {
+        const items = getGrantableInGroup(def.id);
+        const enabledCount = items.filter((p) => workingGrants.has(p.id)).length;
+        const isAll = items.length > 0 && enabledCount === items.length;
+        const isPartial = enabledCount > 0 && enabledCount < items.length;
+
+        const borderColor = isAll ? '#60a5fa' : isPartial ? '#fbbf24' : '#e2e8f0';
+        const bgColor = isAll ? '#f0f7ff' : isPartial ? '#fffbeb' : '#fff';
+        const card = el(
+          'div',
+          `padding:14px 16px;border-radius:12px;border:1px solid ${borderColor};background:${bgColor};display:flex;flex-direction:column;gap:8px;`,
+        );
+
+        const headRow = el('div', 'display:flex;align-items:flex-start;justify-content:space-between;gap:10px;');
+        const titleWrap = el('div', 'display:flex;flex-direction:column;gap:4px;flex:1;');
+        const titleLine = el('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;');
+        titleLine.append(
+          el('span', 'font-size:14px;font-weight:600;color:#0f172a;', def.title),
+          makeBadge(def.badge, def.badgeBg, def.badgeFg),
+        );
+        if (isPartial) {
+          titleLine.appendChild(makeBadge('部分开启', '#fef3c7', '#b45309'));
+        }
+        titleWrap.append(
+          titleLine,
+          el('div', 'font-size:12px;color:#475569;line-height:1.45;', def.desc),
+        );
+
+        const switchLabel = el('label', `display:inline-flex;align-items:center;gap:6px;cursor:${items.length === 0 ? 'not-allowed' : 'pointer'};flex-shrink:0;font-size:12px;color:#334155;`);
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = isAll;
+        cb.indeterminate = isPartial;
+        cb.disabled = items.length === 0;
+        cb.style.width = '16px';
+        cb.style.height = '16px';
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            for (const item of items) workingGrants.set(item.id, '*');
+          } else {
+            for (const item of items) workingGrants.delete(item.id);
+          }
+          dirty = true;
+          renderAll();
+        });
+        switchLabel.append(cb, el('span', 'font-variant-numeric:tabular-nums;font-weight:600;', `${enabledCount} / ${items.length}`));
+        headRow.append(titleWrap, switchLabel);
+        card.appendChild(headRow);
+
+        if (def.warning) {
+          card.appendChild(el('div', 'font-size:11px;color:#92400e;background:#fef3c7;padding:5px 8px;border-radius:6px;line-height:1.4;', def.warning));
+        }
+
+        if (def.id === 'third_party_mcp' && unclassifiedPlugins.length > 0) {
+          const uncCount = unclassifiedPlugins.length;
+          const uncEnabled = unclassifiedPlugins.filter((p) => workingGrants.has(p.id)).length;
+          const noteBtn = el(
+            'button',
+            'text-align:left;font-size:11px;color:#9a3412;background:#ffedd5;border:1px solid #fdba74;padding:5px 8px;border-radius:6px;cursor:pointer;line-height:1.4;',
+            `另有 ${uncCount} 个待审核外部插件（已开启 ${uncEnabled} 个，默认不随总开关开启，点击展开确认）`,
+          );
+          noteBtn.type = 'button';
+          noteBtn.addEventListener('click', () => {
+            advancedOpen = true;
+            activeFilter = 'unclassified';
+            advSection.style.display = 'flex';
+            renderAll();
+          });
+          card.appendChild(noteBtn);
+        }
+
+        capsGrid.appendChild(card);
+      }
+    };
+
+    const renderAdvancedList = (): void => {
       updateHeaderState();
       listContainer.replaceChildren();
       const q = searchQuery.trim().toLowerCase();
 
-      const filtered = plugins.filter((p) => {
-        if (p.category === 'system-internal' && !showSystemInternal) return false;
-        if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
-        if (q) {
-          const hay = `${p.id} ${p.name} ${p.moduleName ?? ''} ${p.description ?? ''} ${p.riskReason ?? ''}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+      const sourcePool =
+        activeFilter === 'admin_only'
+          ? adminOnlyPlugins
+          : activeFilter === 'all'
+            ? businessPlugins
+            : businessPlugins.filter((p) => p.group === activeFilter);
+
+      const filtered = sourcePool.filter((p) => {
+        if (!q) return true;
+        const toolsStr = (p.tools ?? []).join(' ');
+        const hay = `${p.id} ${p.name} ${p.moduleName ?? ''} ${p.description ?? ''} ${p.riskReason ?? ''} ${toolsStr}`.toLowerCase();
+        return hay.includes(q);
       });
 
       if (filtered.length === 0) {
@@ -509,118 +756,121 @@ export function openAdminPanel(): void {
         return;
       }
 
-      const groupOrder: Array<InstalledPluginInfo['category']> = ['base', 'sandbox', 'extension', 'dangerous', 'system-internal'];
-      for (const cat of groupOrder) {
-        const items = filtered.filter((p) => p.category === cat);
-        if (items.length === 0) continue;
-
-        const section = el('div', 'display:flex;flex-direction:column;gap:7px;');
-        const checkedInGroup = items.filter((p) => workingGrants.has(p.id)).length;
-        const secHead = el('div', 'display:flex;align-items:baseline;justify-content:space-between;padding-bottom:4px;border-bottom:1px solid #f1f5f9;');
-        secHead.append(
-          el('div', 'font-size:13px;font-weight:600;color:#0f172a;', `${categoryMeta[cat].title} (${checkedInGroup}/${items.length})`),
-          el('div', 'font-size:11px;color:#64748b;', categoryMeta[cat].desc),
-        );
-        section.appendChild(secHead);
-
-        for (const p of items) {
-          const isChecked = workingGrants.has(p.id);
-          const isBlocked = !p.grantable || p.riskLevel === 'blocked';
-          const border =
-            p.riskLevel === 'blocked' || p.riskLevel === 'dangerous-local'
-              ? '#fca5a5'
+      for (const p of filtered) {
+        const isChecked = workingGrants.has(p.id);
+        const isBlocked = !p.grantable || p.riskLevel === 'forbidden' || p.layer === 'admin_only';
+        const border =
+          p.riskLevel === 'forbidden'
+            ? '#fca5a5'
+            : p.riskLevel === 'unverified'
+              ? '#fdba74'
               : isChecked
                 ? '#93c5fd'
                 : '#e2e8f0';
-          const bg =
-            p.riskLevel === 'blocked'
-              ? '#f8fafc'
-              : p.riskLevel === 'dangerous-local'
-                ? '#fef2f2'
-                : isChecked
-                  ? '#f0f7ff'
-                  : '#fff';
+        const bg =
+          p.riskLevel === 'forbidden'
+            ? '#fef2f2'
+            : isChecked
+              ? '#f0f7ff'
+              : '#fff';
 
-          const card = el(
-            'div',
-            `display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid ${border};background:${bg};opacity:${isBlocked ? '0.72' : '1'};`,
-          );
+        const card = el(
+          'div',
+          `display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:9px;border:1px solid ${border};background:${bg};opacity:${isBlocked ? '0.78' : '1'};`,
+        );
 
-          const left = el('label', `display:flex;align-items:flex-start;gap:9px;flex:1;cursor:${isBlocked ? 'not-allowed' : 'pointer'};`);
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = isChecked;
-          cb.disabled = isBlocked;
-          cb.style.marginTop = '2px';
-          cb.addEventListener('change', () => {
-            if (cb.checked && p.riskLevel === 'dangerous-local') {
-              if (!confirm(`⚠️ "${p.name}" 属于高危本地插件，可能访问宿主机进程或本地资源，确定授权给 ${targetUser.username}？`)) {
-                cb.checked = false;
-                return;
-              }
+        const left = el('label', `display:flex;align-items:flex-start;gap:9px;flex:1;cursor:${isBlocked ? 'not-allowed' : 'pointer'};`);
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = isChecked;
+        cb.disabled = isBlocked;
+        cb.style.marginTop = '3px';
+        cb.addEventListener('change', () => {
+          if (cb.checked && p.riskLevel === 'unverified') {
+            if (!confirm(`确认授权未验证插件「${safeText(p.name, humanizePluginId(p.id) || p.id)}」(${p.id}) 给 ${targetUser.username}？`)) {
+              cb.checked = false;
+              return;
             }
-            if (cb.checked) workingGrants.set(p.id, '*');
-            else workingGrants.delete(p.id);
-            dirty = true;
-            renderList();
-          });
-
-          const info = el('div', 'flex:1;min-width:0;');
-          const titleRow = el('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:600;');
-          titleRow.appendChild(el('span', '', p.name || p.id));
-          titleRow.appendChild(el('code', 'font-size:11px;font-weight:400;color:#64748b;background:#f1f5f9;padding:1px 5px;border-radius:4px;', p.id));
-
-          if (p.recommended) titleRow.appendChild(makeBadge('推荐', '#dbeafe', '#1d4ed8'));
-          if (p.riskLevel === 'blocked') titleRow.appendChild(makeBadge('系统禁授', '#475569', '#fff'));
-          else if (p.riskLevel === 'dangerous-local') titleRow.appendChild(makeBadge('高危本地', '#dc2626', '#fff'));
-          else if (p.riskLevel === 'http') titleRow.appendChild(makeBadge('HTTP/Host', '#f59e0b', '#fff'));
-          else if (p.riskLevel === 'sandbox') titleRow.appendChild(makeBadge('容器沙箱', '#0ea5e9', '#fff'));
-          else if (p.category !== 'system-internal') titleRow.appendChild(makeBadge('安全', '#10b981', '#fff'));
-
-          info.appendChild(titleRow);
-          const subText = p.riskReason ?? p.description;
-          if (subText) {
-            info.appendChild(el('div', 'font-size:12px;color:#64748b;margin-top:3px;line-height:1.4;', subText));
           }
-          left.append(cb, info);
-          card.appendChild(left);
+          if (cb.checked) workingGrants.set(p.id, '*');
+          else workingGrants.delete(p.id);
+          dirty = true;
+          renderAll();
+        });
 
-          // Fine-grained tool whitelist input when checked
-          if (isChecked && !isBlocked) {
-            const currentTools = workingGrants.get(p.id);
-            const toolsBox = el('div', 'display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0;');
-            toolsBox.appendChild(el('span', 'font-size:11px;color:#64748b;', '允许工具 (* 或逗号分隔)'));
-            const toolsInput = el('input', 'width:155px;padding:4px 7px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px;font-family:monospace;');
-            toolsInput.value = currentTools === '*' || !currentTools ? '*' : currentTools.join(', ');
-            toolsInput.addEventListener('change', () => {
-              const raw = toolsInput.value.trim();
-              if (!raw || raw === '*') {
-                workingGrants.set(p.id, '*');
-              } else {
-                const parsed = raw.split(',').map((s) => s.trim()).filter(Boolean);
-                workingGrants.set(p.id, parsed.length > 0 ? parsed : '*');
-              }
-              dirty = true;
-              updateHeaderState();
-            });
-            toolsBox.appendChild(toolsInput);
-            card.appendChild(toolsBox);
-          }
+        const info = el('div', 'flex:1;min-width:0;');
+        const titleRow = el('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:600;');
+        titleRow.appendChild(el('span', '', safeText(p.name, humanizePluginId(p.id) || p.id)));
+        titleRow.appendChild(el('code', 'font-size:11px;font-weight:400;color:#64748b;background:#f1f5f9;padding:1px 5px;border-radius:4px;', p.id));
+        if (p.recommended) titleRow.appendChild(makeBadge('推荐', '#dbeafe', '#1d4ed8'));
+        titleRow.appendChild(riskBadgeFor(p.riskLevel));
+        for (const cap of p.capabilities ?? []) {
+          titleRow.appendChild(makeBadge(cap, '#f1f5f9', '#475569'));
+        }
+        info.appendChild(titleRow);
 
-          section.appendChild(card);
+        const descText = safeText(p.description, '');
+        if (descText) {
+          info.appendChild(el('div', 'font-size:12px;color:#475569;margin-top:3px;line-height:1.4;', descText));
+        }
+        if (p.riskReason) {
+          info.appendChild(el('div', 'font-size:11px;color:#9a3412;margin-top:2px;line-height:1.4;', p.riskReason));
         }
 
-        listContainer.appendChild(section);
+        const toolsList = Array.isArray(p.tools) ? p.tools : [];
+        if (toolsList.length > 0) {
+          const toolsRow = el('div', 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:5px;');
+          toolsRow.appendChild(el('span', 'font-size:11px;color:#64748b;', 'Tools:'));
+          for (const t of toolsList.slice(0, 5)) {
+            toolsRow.appendChild(el('code', 'font-size:10px;color:#334155;background:#e2e8f0;padding:1px 5px;border-radius:4px;', t));
+          }
+          if (toolsList.length > 5) {
+            toolsRow.appendChild(makeBadge(`+${toolsList.length - 5}`, '#e2e8f0', '#475569'));
+          }
+          info.appendChild(toolsRow);
+        }
+
+        left.append(cb, info);
+        card.appendChild(left);
+
+        if (isChecked && !isBlocked) {
+          const currentTools = workingGrants.get(p.id);
+          const toolsBox = el('div', 'display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0;');
+          toolsBox.appendChild(el('span', 'font-size:11px;color:#64748b;', '允许工具 (* 或逗号分隔)'));
+          const toolsInput = el('input', 'width:155px;padding:4px 7px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px;font-family:monospace;');
+          toolsInput.value = currentTools === '*' || !currentTools ? '*' : currentTools.join(', ');
+          toolsInput.addEventListener('change', () => {
+            const raw = toolsInput.value.trim();
+            if (!raw || raw === '*') {
+              workingGrants.set(p.id, '*');
+            } else {
+              const parsed = raw.split(',').map((s) => s.trim()).filter(Boolean);
+              workingGrants.set(p.id, parsed.length > 0 ? parsed : '*');
+            }
+            dirty = true;
+            updateHeaderState();
+          });
+          toolsBox.appendChild(toolsInput);
+          card.appendChild(toolsBox);
+        }
+
+        listContainer.appendChild(card);
       }
+    };
+
+    const renderAll = (): void => {
+      updateHeaderState();
+      renderCapabilityCards();
+      if (advancedOpen) renderAdvancedList();
     };
 
     searchInput.addEventListener('input', () => {
       searchQuery = searchInput.value;
-      renderList();
+      renderAdvancedList();
     });
 
-    content.append(topBar, presetBar, filterRow, listContainer, stickyBar);
-    renderList();
+    content.append(topBar, presetRow, capsGrid, advToggleBtn, advSection, stickyBar);
+    renderAll();
   };
 
   const renderModelsTab = async (): Promise<void> => {

@@ -33,6 +33,7 @@ export declare class MultiuserRepository {
     constructor(dbPath: string);
     close(): void;
     countUsers(): number;
+    countAdmins(): number;
     createUser(input: {
         id?: string;
         username: string;

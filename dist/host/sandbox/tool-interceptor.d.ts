@@ -2,6 +2,8 @@ import type { ResolvedMultiuserConfig } from '../../shared/types.js';
 import type { MultiuserRepository } from '../db/repository.js';
 import type { DshAgentLike } from '../types/dsh-ambient.js';
 import type { ContainerExecHandle, ContainerExecHostProvider } from './exec-host.js';
+import { type SandboxProvider } from './provider.js';
+import type { SandboxProviderResolver } from './resolver.js';
 export interface DshToolExecutionInputLike {
     readonly name: string;
     readonly arguments: unknown;
@@ -26,7 +28,7 @@ export interface DshToolExecutionResult {
         readonly text: string;
     }>;
 }
-/** Tools routed directly into the user's isolated container sandbox (`dsh-sbx-<userId>`). */
+/** Tools routed directly into the user's isolated sandbox (`bwrap` / `landlock` / optional container). */
 export declare const SANDBOX_ROUTED_TOOLS: ReadonlySet<string>;
 /**
  * Translate a model-supplied path into a strict container `/workspace/...` path.
@@ -38,19 +40,29 @@ export declare const SANDBOX_ROUTED_TOOLS: ReadonlySet<string>;
  */
 export declare function translatePathToContainer(rawPath: string | undefined, hostWorkspacePath: string): string;
 /**
- * Execute a single tool call strictly inside the user's container sandbox.
- * NEVER touches the host filesystem or spawns host shells.
+ * Translate a model-supplied path into a strict path inside `sandboxWsRoot`.
+ * Handles both mount-namespaced providers (`bwrap`/`docker`/`podman` using `'/workspace'`)
+ * and host-path providers (`landlock`/`unsafe-local` using the user's real workspace dir).
+ */
+export declare function translatePathForSandbox(rawPath: string | undefined, hostWorkspacePath: string, sandboxMountPath?: string): string;
+/**
+ * Execute a single tool call strictly inside the user's isolated sandbox.
+ * Accepts either a pluggable `SandboxProvider` (preferred: `bwrap` / `landlock`)
+ * or a legacy `ContainerExecHandle`. NEVER touches host files directly or spawns host shells.
  */
 export declare function executeToolInSandbox(options: {
     name: string;
     args: unknown;
     hostWorkspacePath: string;
-    handle: ContainerExecHandle;
+    userId?: string;
+    provider?: SandboxProvider;
+    handle?: ContainerExecHandle;
     signal?: AbortSignal;
 }): Promise<DshToolExecutionResult>;
 export interface SandboxToolGuardDeps {
     repo: MultiuserRepository;
     config: ResolvedMultiuserConfig;
+    sandboxResolver?: SandboxProviderResolver;
     execHostProvider?: ContainerExecHostProvider;
     resolveOwnerByCwd?: (cwd: string | undefined) => string | undefined;
 }
@@ -60,7 +72,7 @@ export interface SandboxToolGuardDeps {
  * 1. Mandatory blacklist & `danger-full-access` escalation are always blocked.
  * 2. Phase 1 (`sandboxEnabled === false`): all exec/fs tools are denied for regular users.
  * 3. Phase 2 (`sandboxEnabled === true`): all exec/fs tools are intercepted BEFORE the host
- *    tool body runs and executed strictly inside `dsh-sbx-<userId>` (fail-closed!).
+ *    tool body runs and executed strictly inside the resolved `SandboxProvider` (fail-closed!).
  */
 export declare function createSandboxToolGuards(deps: SandboxToolGuardDeps): {
     preExecute: (exec: DshToolExecutionInputLike, next: () => Promise<DshPreToolDecision>) => Promise<DshPreToolDecision>;

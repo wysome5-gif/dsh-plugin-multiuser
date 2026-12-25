@@ -9,7 +9,10 @@ export declare function hashPassword(password: string): Promise<string>;
 export declare function verifyPassword(password: string, storedHash: string): Promise<boolean>;
 /** Generate a cryptographically random opaque session token (256 bits). */
 export declare function generateSessionToken(): string;
-/** Compute SHA-256 hex digest of a session token for database storage. */
-export declare function hashSessionToken(token: string): string;
+/**
+ * Compute session token digest for database storage.
+ * Uses HMAC-SHA256 keyed by `sessionKey` when provided, otherwise plain SHA-256.
+ */
+export declare function hashSessionToken(token: string, sessionKey?: string): string;
 /** Validate minimum password policy for new/changed passwords. */
 export declare function validatePasswordStrength(password: string): string | null;

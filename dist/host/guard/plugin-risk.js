@@ -1,3 +1,5 @@
+import { humanizePluginId, resolveLocalizedText, stripIncludePrefix } from '../../shared/localize.js';
+import { lookupBuiltinPluginMeta } from './builtin-plugin-catalog.js';
 /**
  * Plugins hard-blocked from EVER being granted to regular users (enforced both
  * in Admin UI and server-side on `PUT /admin/api/users/:id/plugins`).
@@ -20,68 +22,42 @@ export const HARD_BLOCKED_PLUGINS = new Set([
     'cordis-host-runner',
     'cordis-client-runner',
     'tool-cordis',
+    'tool-schedule',
+    'persistent-bash',
+    'persistent-pwsh',
+    'builtin-browser',
+    'cua',
+    'desktop-host',
+    'mcp-manager',
+    'mcp-config',
 ]);
-/** Safe base chat plugins recommended for every regular user. */
-const BASE_PLUGIN_META = {
-    'tool-todo': { label: '任务清单 (Todo)', desc: '对话内待办列表追踪，纯会话态，无宿主机访问', recommended: true },
-    'tool-goal': { label: '目标追踪 (Goal)', desc: '长任务目标拆解与进度管理，纯会话态', recommended: true },
-    'user-questions': { label: '互动追问 (Ask User)', desc: '模型在信息不足时向用户发起选择题/澄清确认', recommended: true },
-    'tool-session-control': { label: '会话控制 (Session Control)', desc: '管理当前用户本人会话的状态与摘要' },
-    'tool-skill': { label: '技能调用 (Skills)', desc: '加载并调用已授权的只读技能说明' },
-    'tool-present': { label: '结果展示 (Present)', desc: '结构化展示图表与卡片内容' },
-};
-/** Container-sandboxed execution & file tools (only active when sandboxEnabled=true). */
-const SANDBOX_PLUGIN_META = {
-    'tool-bash': { label: '终端命令 (Bash)', desc: '在用户专属隔离容器内执行 Shell 命令（Phase 1 自动禁用）' },
-    'tool-pwsh': { label: 'PowerShell', desc: '在容器沙箱内执行 PowerShell（Phase 1 自动禁用）' },
-    'tool-fs': { label: '文件读写 (FS)', desc: '在容器 `/workspace` 内读写与编辑文件（Phase 1 自动禁用）' },
-    'tool-fs-search': { label: '文件搜索 (Glob/Grep)', desc: '在容器 `/workspace` 内检索代码与文件（Phase 1 自动禁用）' },
-    'tool-jobs': { label: '后台任务 (Jobs)', desc: '管理容器内的后台长时运行进程' },
-    'tool-workflow': { label: '工作流执行 (Workflow)', desc: '在沙箱内编排多步骤工具调用' },
-    'tool-subagent': { label: '子智能体 (Subagent)', desc: '派生受同等权限约束的子智能体协作' },
-    'tool-subagent-fork': { label: '子智能体分叉', desc: '在当前会话上下文上分叉只读/受限子任务' },
-    'tool-subagent-control': { label: '子智能体控制', desc: '查看与终止本人会话派生的子智能体' },
-    'tool-agent-team': { label: '智能体协作组', desc: '多智能体协作编排工具' },
-    'tool-document': { label: '文档处理 (Document)', desc: '在工作区内解析与生成常见文档' },
-    'office-kit': { label: '办公套件 (Office Kit)', desc: '处理 Word/Excel/PPT/PDF 等办公文件' },
-    'skill-office': { label: '办公文档技能', desc: '内置办公文档处理提示与规范' },
-    'workspace-dependencies': { label: '工作区依赖分析', desc: '检查当前沙箱工作区依赖' },
-};
-/** High-risk local plugins that touch host processes/browser/cron/MCP. */
-const DANGEROUS_PLUGIN_PATTERNS = [
-    /mcp/i,
-    /child_process/i,
-    /builtin-browser/i,
+/** High-risk admin-only control-plane or host-bypass plugin patterns. */
+const ADMIN_ONLY_PATTERNS = [
+    /^(plugin-manager|tool-plugin-manager|plugin-market|tool-plugin-market)$/i,
+    /^(config-editor|credentials|directory-picker|open-in-app|terminal-controller)$/i,
+    /^(tool-cordis|cordis-host-runner|cordis-client-runner)$/i,
+    /^(tool-schedule|persistent-bash|persistent-pwsh)$/i,
+    /^builtin-browser$/i,
     /(^|-)cua($|-)/i,
-    /(^|-)schedule($|-)/i,
-    /open-in-app/i,
-    /directory-picker/i,
-    /terminal-controller/i,
-    /plugin-manager/i,
-    /plugin-market/i,
     /desktop-host/i,
+    /mcp-(manager|config|servers?)/i,
+    /child_process/i,
+    /dsh-plugin-multiuser/i,
+    /dsh-host-authentication-token/i,
 ];
-/** Pure HTTP / network plugins running on Host. */
-const HTTP_PLUGIN_PATTERNS = [
-    /^tool-web$/,
-    /^web-search/,
-    /^web-fetch/,
-    /^web-deepseek/,
-    /knowledge/i,
-    /rag/i,
-    /http/i,
-];
-/** Internal framework / UI plumbing entries that admins normally don't grant manually. */
-const SYSTEM_INTERNAL_PATTERNS = [
+/** Official internal DSH runtime / framework / UI plumbing modules. */
+const SYSTEM_CORE_PATTERNS = [
     /^ui-/,
     /^client-/,
     /^cordis-/,
     /^typert/,
-    /^session-(?!control)/,
+    /^session(?!-control)/,
     /^storage/,
-    /^llm-/,
+    /^llm($|-)/,
     /^preset-/,
-    /^compaction-/,
+    /^persona$/,
+    /^preset$/,
+    /^compaction/,
     /^spill-/,
     /^timeout-/,
     /^sandbox/,
@@ -107,7 +83,7 @@ const SYSTEM_INTERNAL_PATTERNS = [
     /^agent$/,
     /^agent-/,
     /^approval$/,
-    /^permission$/,
+    /^permission/,
     /^shell-env$/,
     /^subprocess$/,
     /^timer$/,
@@ -138,7 +114,6 @@ const SYSTEM_INTERNAL_PATTERNS = [
     /^workspace-files$/,
     /^job-controller$/,
     /^jobs$/,
-    /^session-controller$/,
     /^plugin-inventory$/,
     /^plugin-package-inventory/,
     /^plugin-recommendations$/,
@@ -150,16 +125,42 @@ const SYSTEM_INTERNAL_PATTERNS = [
     /^harness-dev-context$/,
     /^skill$/,
     /^skill-filesystem$/,
+    /-skills$/,
     /^upstream-skills$/,
     /^goal$/,
     /^subagent$/,
+    /^pty$/,
+    /^terminal-bash$/,
+    /^time-context$/,
+    /^http-proxy$/,
+    /^logger$/,
+    /^logging$/,
+];
+/** Explicit MCP third-party extension pattern. */
+const THIRD_PARTY_MCP_PATTERN = /mcp/i;
+/** Explicit web search / fetch / network retrieval patterns (strict, never a catch-all). */
+const NETWORK_WEB_PATTERNS = [
+    /^tool-web$/i,
+    /^web-(search|fetch|deepseek)/i,
+    /\b(web[-_]?search|web[-_]?fetch|crawler|rag|knowledge[-_]?base)\b/i,
 ];
 export const PLUGIN_GRANT_PRESETS = Object.freeze({
-    minimal: ['tool-todo', 'tool-goal', 'user-questions'],
-    'sandbox-dev': ['tool-todo', 'tool-goal', 'user-questions', 'tool-skill', 'tool-bash', 'tool-fs', 'tool-fs-search', 'tool-jobs'],
+    minimal: ['tool-todo', 'tool-goal', 'tool-ask-user', 'user-questions'],
+    'sandbox-dev': [
+        'tool-todo',
+        'tool-goal',
+        'tool-ask-user',
+        'user-questions',
+        'tool-skill',
+        'tool-bash',
+        'tool-fs',
+        'tool-fs-search',
+        'tool-jobs',
+    ],
     'sandbox-full': [
         'tool-todo',
         'tool-goal',
+        'tool-ask-user',
         'user-questions',
         'tool-skill',
         'tool-bash',
@@ -167,98 +168,187 @@ export const PLUGIN_GRANT_PRESETS = Object.freeze({
         'tool-fs-search',
         'tool-jobs',
         'tool-web',
+        'tool-document',
         'office-kit',
         'skill-office',
     ],
 });
-export function isHardBlockedPlugin(pluginId) {
-    const id = pluginId.trim();
-    if (HARD_BLOCKED_PLUGINS.has(id))
-        return true;
-    if (/^(plugin-manager|tool-plugin-manager|plugin-market|tool-plugin-market|credentials|config-editor|directory-picker)$/i.test(id)) {
-        return true;
+/**
+ * Compute exact grantable business plugin IDs for a quick preset from the live catalog.
+ * Falls back to static `PLUGIN_GRANT_PRESETS[preset]` if the catalog has no matching entries.
+ */
+export function resolvePresetPluginIds(preset, catalog) {
+    if (!catalog || catalog.length === 0) {
+        return [...(PLUGIN_GRANT_PRESETS[preset] ?? [])];
     }
-    return false;
+    const allowedGroups = new Set(['basic_chat']);
+    if (preset === 'sandbox-dev' || preset === 'sandbox-full') {
+        allowedGroups.add('sandbox_exec');
+    }
+    if (preset === 'sandbox-full') {
+        allowedGroups.add('network_web');
+    }
+    const matched = catalog
+        .filter((p) => p.layer === 'business' && p.grantable && p.group && allowedGroups.has(p.group))
+        .map((p) => p.id);
+    if (matched.length > 0) {
+        return Array.from(new Set(matched));
+    }
+    return [...(PLUGIN_GRANT_PRESETS[preset] ?? [])];
 }
+export function normalizePluginId(pluginId) {
+    return stripIncludePrefix(pluginId);
+}
+function isOfficialCoreModule(moduleName) {
+    return moduleName === '' || moduleName.startsWith('@deepseek-ai/') || moduleName.startsWith('cordis');
+}
+export function isHardBlockedPlugin(pluginId) {
+    const raw = pluginId.trim();
+    const norm = normalizePluginId(raw);
+    if (HARD_BLOCKED_PLUGINS.has(raw) || HARD_BLOCKED_PLUGINS.has(norm))
+        return true;
+    return ADMIN_ONLY_PATTERNS.some((re) => re.test(raw) || re.test(norm));
+}
+function mergeTools(a, b) {
+    const set = new Set();
+    for (const item of a ?? []) {
+        if (typeof item === 'string' && item.trim())
+            set.add(item.trim());
+    }
+    for (const item of b ?? []) {
+        if (typeof item === 'string' && item.trim())
+            set.add(item.trim());
+    }
+    return [...set];
+}
+/**
+ * Classify a plugin entry into the strict 3-layer architecture:
+ * 1. `admin_only` (`riskLevel: 'forbidden'`, `grantable: false`)
+ * 2. Curated `business` plugin from `builtin-plugin-catalog`
+ * 3. `system_core` (ALL `include:*` entries + official DSH internal runtime modules)
+ * 4. Explicit `third_party_mcp` (`riskLevel: 'unverified'`)
+ * 5. Explicit `network_web` (`riskLevel: 'network'`)
+ * 6. Fallback `business` / `unclassified` (`riskLevel: 'unverified'` — NEVER `safe` or `network_web`!)
+ */
 export function classifyPluginRisk(plugin, explicitDangerous = []) {
-    const id = plugin.id.trim();
-    const mod = plugin.moduleName ?? '';
-    // 1. Hard-blocked system/control-plane plugins
-    if (isHardBlockedPlugin(id) || isHardBlockedPlugin(mod)) {
+    const rawId = plugin.id.trim();
+    const normId = normalizePluginId(rawId);
+    const mod = (plugin.moduleName ?? '').trim();
+    const isIncludeEntry = /^include:/i.test(rawId);
+    const fallbackName = humanizePluginId(rawId) || normId || rawId;
+    const resolvedName = resolveLocalizedText(plugin.title ?? plugin.name, fallbackName);
+    const resolvedDesc = resolveLocalizedText(plugin.description, '');
+    const runtimeTools = mergeTools(plugin.tools, undefined);
+    // 1. Admin-only / hard-blocked control plane or host-bypass modules
+    const isExplicitDanger = explicitDangerous.includes(rawId) ||
+        explicitDangerous.includes(normId) ||
+        (resolvedName ? explicitDangerous.includes(resolvedName) : false);
+    if (isExplicitDanger ||
+        isHardBlockedPlugin(rawId) ||
+        isHardBlockedPlugin(normId) ||
+        (mod !== '' && (isHardBlockedPlugin(mod) || ADMIN_ONLY_PATTERNS.some((re) => re.test(mod))))) {
         return {
-            ...plugin,
-            category: 'dangerous',
-            riskLevel: 'blocked',
-            riskReason: '系统控制面核心组件，硬编码禁止向普通用户开放',
+            id: rawId,
+            name: resolvedName,
+            moduleName: mod || undefined,
+            description: resolvedDesc || '仅限管理员使用的系统控制面或高危宿主组件',
+            enabled: plugin.enabled,
+            layer: 'admin_only',
+            riskLevel: 'forbidden',
+            riskReason: '可能绕过沙箱或影响宿主机全局配置，普通成员禁止授权',
+            capabilities: ['仅限管理员'],
+            tools: runtimeTools,
             grantable: false,
         };
     }
-    // 2. Known safe base chat plugins
-    const baseMeta = BASE_PLUGIN_META[id];
-    if (baseMeta) {
+    // 2. Curated built-in business plugin dictionary (checked BEFORE system_core so
+    //    included business tools & known third-party plugins like `include:db-advisor` always appear in `business`)
+    const builtin = lookupBuiltinPluginMeta(normId, mod);
+    if (builtin) {
         return {
-            ...plugin,
-            name: baseMeta.label,
-            description: baseMeta.desc,
-            category: 'base',
+            id: rawId,
+            name: builtin.name,
+            moduleName: mod || undefined,
+            description: builtin.description || resolvedDesc,
+            enabled: plugin.enabled,
+            layer: 'business',
+            group: builtin.group,
+            riskLevel: builtin.riskLevel,
+            riskReason: builtin.riskLevel === 'network'
+                ? '涉及外部网络请求或网页抓取，建议配合出口代理/内网黑名单防止 SSRF'
+                : undefined,
+            capabilities: [...builtin.capabilities],
+            tools: mergeTools(builtin.tools, runtimeTools),
+            grantable: true,
+            recommended: builtin.recommended,
+        };
+    }
+    // 3. Official DSH internal runtime / framework / UI plumbing modules.
+    //    NOTE: User-installed third-party bundles mounted via `cordis-plugin-include` ALSO carry
+    //    the `include:` entryId prefix (e.g. `include:db-advisor` with `moduleName: 'dsh-plugin-db-advisor'`),
+    //    so `system_core` MUST require an official core module specifier!
+    const isOfficialCore = isOfficialCoreModule(mod);
+    if (isOfficialCore && (isIncludeEntry || SYSTEM_CORE_PATTERNS.some((re) => re.test(normId)))) {
+        return {
+            id: rawId,
+            name: resolvedName,
+            moduleName: mod || undefined,
+            description: resolvedDesc || '宿主运行时自动托管的底层系统组件（无需普通用户授权）',
+            enabled: plugin.enabled,
+            layer: 'system_core',
             riskLevel: 'safe',
-            grantable: true,
-            recommended: baseMeta.recommended,
-        };
-    }
-    // 3. Known sandboxed execution/file plugins
-    const sbxMeta = SANDBOX_PLUGIN_META[id];
-    if (sbxMeta) {
-        return {
-            ...plugin,
-            name: sbxMeta.label,
-            description: sbxMeta.desc,
-            category: 'sandbox',
-            riskLevel: 'sandbox',
-            riskReason: '依赖 Per-User 容器沙箱隔离执行；未开启沙箱时会被自动禁用',
-            grantable: true,
-        };
-    }
-    // 4. High-risk local plugins (MCP, browser, CUA, cron, host process)
-    if (explicitDangerous.includes(id) ||
-        explicitDangerous.includes(plugin.name) ||
-        DANGEROUS_PLUGIN_PATTERNS.some((re) => re.test(id) || re.test(plugin.name) || re.test(mod))) {
-        return {
-            ...plugin,
-            category: 'dangerous',
-            riskLevel: 'dangerous-local',
-            riskReason: '可能直接调用宿主机进程、浏览器或本地 MCP，极不建议授权给普通用户',
-            grantable: true,
-        };
-    }
-    // 5. Pure HTTP / web search plugins
-    if (HTTP_PLUGIN_PATTERNS.some((re) => re.test(id) || re.test(plugin.name) || re.test(mod))) {
-        return {
-            ...plugin,
-            category: 'extension',
-            riskLevel: 'http',
-            riskReason: '运行于 Host 的网络/检索类插件，建议配合内网黑名单代理使用',
-            grantable: true,
-        };
-    }
-    // 6. Internal DSH framework / UI plumbing (hidden by default in Admin UI)
-    const isOfficialCore = mod.startsWith('@deepseek-ai/') || mod === '';
-    if (isOfficialCore && SYSTEM_INTERNAL_PATTERNS.some((re) => re.test(id))) {
-        return {
-            ...plugin,
-            category: 'system-internal',
-            riskLevel: 'safe',
-            description: plugin.description ?? 'DSH 框架底层或界面组件（一般无需单独授权）',
+            capabilities: ['宿主托管'],
+            tools: runtimeTools,
             grantable: false,
         };
     }
-    // 7. Third-party / marketplace / custom user plugins
-    const category = 'extension';
-    const riskLevel = 'safe';
+    // 5. Explicit third-party MCP extension
+    if (THIRD_PARTY_MCP_PATTERN.test(normId) || THIRD_PARTY_MCP_PATTERN.test(mod)) {
+        return {
+            id: rawId,
+            name: resolvedName,
+            moduleName: mod || undefined,
+            description: resolvedDesc || '外部 MCP 扩展插件，请核实来源与工具权限后再开启',
+            enabled: plugin.enabled,
+            layer: 'business',
+            group: 'third_party_mcp',
+            riskLevel: 'unverified',
+            riskReason: '第三方 MCP 扩展可能调用外部进程或远程服务，请审核后按需授权',
+            capabilities: ['外部扩展'],
+            tools: runtimeTools,
+            grantable: true,
+        };
+    }
+    // 6. Explicit network / web search / fetch plugins
+    if (NETWORK_WEB_PATTERNS.some((re) => re.test(normId) || re.test(mod))) {
+        return {
+            id: rawId,
+            name: resolvedName,
+            moduleName: mod || undefined,
+            description: resolvedDesc || '联网检索或网页抓取插件，会发起外部 HTTP/HTTPS 请求',
+            enabled: plugin.enabled,
+            layer: 'business',
+            group: 'network_web',
+            riskLevel: 'network',
+            riskReason: '涉及外部网络请求或网页抓取，建议配合出口代理/内网黑名单防止 SSRF',
+            capabilities: ['发起联网'],
+            tools: runtimeTools,
+            grantable: true,
+        };
+    }
+    // 7. Strict fallback: unclassified & unverified (NEVER default to `safe` or `network_web`!)
     return {
-        ...plugin,
-        category,
-        riskLevel,
+        id: rawId,
+        name: resolvedName,
+        moduleName: mod || undefined,
+        description: resolvedDesc || '未在内置字典中登记的外部插件',
+        enabled: plugin.enabled,
+        layer: 'business',
+        group: 'unclassified',
+        riskLevel: 'unverified',
+        riskReason: '未在内置白名单中登记的外部插件，默认不开启，请管理员审核后按需授权',
+        capabilities: ['待审核'],
+        tools: runtimeTools,
         grantable: true,
     };
 }

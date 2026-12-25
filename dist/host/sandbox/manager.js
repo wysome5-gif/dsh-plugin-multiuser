@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { sanitizeUserId } from '../db/repository.js';
+import { ensureUserDirectories } from '../storage/paths.js';
 const execFileAsync = promisify(execFileCb);
 export const defaultCommandRunner = {
     async exec(binary, args, options) {
@@ -93,12 +94,20 @@ export class UserSandboxManager {
     }
     workspacePathForUser(userId) {
         const safe = sanitizeUserId(userId);
-        const ws = path.resolve(this.config.workspacesDir, safe);
-        const root = path.resolve(this.config.workspacesDir);
-        if (!ws.startsWith(root + path.sep)) {
+        if (this.config.explicitWorkspacesDir) {
+            const ws = path.resolve(this.config.workspacesDir, safe);
+            const root = path.resolve(this.config.workspacesDir);
+            if (!ws.startsWith(root + path.sep)) {
+                throw new Error(`multiuser: workspace path escape detected for user "${safe}"`);
+            }
+            return ws;
+        }
+        const usersRoot = path.resolve(this.config.usersDir);
+        const userRoot = path.resolve(usersRoot, safe);
+        if (!userRoot.startsWith(usersRoot + path.sep)) {
             throw new Error(`multiuser: workspace path escape detected for user "${safe}"`);
         }
-        return ws;
+        return path.join(userRoot, 'workspace');
     }
     startIdleReaper() {
         if (this.idleTimer)
@@ -165,8 +174,13 @@ export class UserSandboxManager {
     async doEnsureRunning(userId) {
         const containerName = containerNameForUser(userId);
         const workspacePath = this.workspacePathForUser(userId);
-        fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
-        fs.mkdirSync(path.join(workspacePath, 'uploads'), { recursive: true, mode: 0o700 });
+        if (this.config.explicitWorkspacesDir) {
+            fs.mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(path.join(workspacePath, 'uploads'), { recursive: true, mode: 0o700 });
+        }
+        else {
+            ensureUserDirectories(this.config.usersDir, userId);
+        }
         const state = await this.inspectState(userId);
         if (state === 'running') {
             this.touch(userId);

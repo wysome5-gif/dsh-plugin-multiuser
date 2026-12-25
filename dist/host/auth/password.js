@@ -77,8 +77,14 @@ export async function verifyPassword(password, storedHash) {
 export function generateSessionToken() {
     return crypto.randomBytes(32).toString('base64url');
 }
-/** Compute SHA-256 hex digest of a session token for database storage. */
-export function hashSessionToken(token) {
+/**
+ * Compute session token digest for database storage.
+ * Uses HMAC-SHA256 keyed by `sessionKey` when provided, otherwise plain SHA-256.
+ */
+export function hashSessionToken(token, sessionKey) {
+    if (sessionKey) {
+        return crypto.createHmac('sha256', sessionKey).update(token, 'utf8').digest('hex');
+    }
     return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 /** Validate minimum password policy for new/changed passwords. */

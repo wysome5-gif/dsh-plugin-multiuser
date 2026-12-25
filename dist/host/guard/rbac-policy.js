@@ -3,10 +3,19 @@ export const ALLOWED_METADATA_ACTIONS = new Set([
     // Only returns { configured, source, writable, masked }; never returns secret values.
     'credentials/describe',
 ]);
-/** Namespaces completely forbidden for regular (`dsh-user`) peers (except ALLOWED_METADATA_ACTIONS). */
+/**
+ * Namespaces completely forbidden for regular (`dsh-user`) peers (except ALLOWED_METADATA_ACTIONS).
+ *
+ * Security boundary: regular members are strictly prohibited from installing third-party
+ * plugins or modifying shared host MCP configurations, because host-loaded plugins and
+ * shared MCP servers execute outside the per-user subprocess sandbox (`bwrap` / `landlock`).
+ */
 export const BLOCKED_NAMESPACES_FOR_USER = Object.freeze([
     'pluginManager',
     'pluginMarket',
+    'mcpManager',
+    'mcpServers',
+    'mcpConfig',
     'credentials',
     'desktopFiles',
     'directoryPicker',

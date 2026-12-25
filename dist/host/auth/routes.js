@@ -1,15 +1,19 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildUiFlags } from '../../shared/types.js';
 import { formatUtcDate } from '../db/repository.js';
+import { resolveUserSandboxDirs } from '../sandbox/provider.js';
+import { ensureUserDirectories, resolveSafeUserPath } from '../storage/paths.js';
 import { DEFAULT_BASE_PLUGIN_GRANTS, ensureDefaultPluginGrants } from '../guard/agent-guard.js';
-import { PLUGIN_GRANT_PRESETS, isHardBlockedPlugin, } from '../guard/plugin-risk.js';
+import { isHardBlockedPlugin, resolvePresetPluginIds, } from '../guard/plugin-risk.js';
 import { QuotaGuard } from '../guard/quota-guard.js';
 import { ALLOWED_METADATA_ACTIONS, BLOCKED_ACTIONS_FOR_USER, BLOCKED_NAMESPACES_FOR_USER, } from '../guard/rbac-policy.js';
 import { normalizeEndpoint } from '../guard/rpc-guard.js';
 import { renderLoginPageHtml } from './login-page.js';
 import { generateSessionToken, hashPassword, hashSessionToken, validatePasswordStrength, verifyPassword, } from './password.js';
 import { authenticateRequestUser, buildSessionCookie, readHeader, shouldSetSecureCookie, } from './provider.js';
+import { renderSetupPageHtml } from './setup-page.js';
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB
 function sendJson(res, status, body, extraHeaders = {}) {
     const payload = JSON.stringify(body);
@@ -105,8 +109,16 @@ export function sanitizeUploadFilename(raw) {
     return base;
 }
 /** Resolve upload path strictly inside `<workspace>/uploads` without following symlinks outside. */
-function resolveSafeUploadPath(workspacePath, filename) {
+function resolveSafeUploadPath(config, userId, workspacePath, filename) {
     const safeName = sanitizeUploadFilename(filename);
+    if (!config.explicitWorkspacesDir) {
+        try {
+            return resolveSafeUserPath(config.usersDir, userId, `uploads/${safeName}`, 'workspace');
+        }
+        catch (err) {
+            throw new HttpError(403, err instanceof Error ? err.message : '文件路径越界');
+        }
+    }
     const wsResolved = path.resolve(workspacePath);
     const uploadsDir = path.join(wsResolved, 'uploads');
     fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
@@ -128,19 +140,142 @@ function resolveSafeUploadPath(workspacePath, filename) {
     }
     return candidate;
 }
+function generateNewUserId() {
+    return `u_${crypto.randomBytes(8).toString('hex')}`;
+}
+function resolveNewUserWorkspacePath(config, userId) {
+    if (config.explicitWorkspacesDir) {
+        const ws = path.join(config.workspacesDir, userId);
+        fs.mkdirSync(ws, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(path.join(ws, 'uploads'), { recursive: true, mode: 0o700 });
+        return ws;
+    }
+    const dirs = ensureUserDirectories(config.usersDir, userId);
+    return dirs.workspaceDir;
+}
+function issueSessionCookieForUser(deps, req, userId, ip) {
+    const rawToken = generateSessionToken();
+    const tokenHash = hashSessionToken(rawToken, deps.sessionKey);
+    const ttlSec = deps.config.sessionTtlHours * 3600;
+    deps.repo.createAuthSession({
+        tokenHash,
+        userId,
+        ipAddress: ip,
+        userAgent: readHeader(req.headers, 'user-agent') ?? null,
+        expiresAt: Date.now() + ttlSec * 1000,
+    });
+    const secure = shouldSetSecureCookie(deps.config.cookieSecure, deps.protocol?.(), req.headers);
+    return buildSessionCookie(deps.config.cookieName, rawToken, ttlSec, secure);
+}
 /**
- * Create the request waterfall interceptor handling authentication gating
- * and all `/auth/*`, `/admin/api/*`, and `/files/*` endpoints.
+ * Create the request waterfall interceptor handling setup wizard,
+ * authentication gating, and all `/auth/*`, `/admin/api/*`, and `/files/*` endpoints.
  */
 export function createHttpMiddleware(deps) {
-    const { config, repo, rateLimiter, registry, sandboxManager } = deps;
+    const { config, repo, rateLimiter, registry, setupManager, sessionKey } = deps;
     return async function handleRequest(req, res, next) {
         const url = new URL(req.url ?? '/', 'http://dsh.local');
         const pathname = url.pathname;
         const method = (req.method ?? 'GET').toUpperCase();
         try {
+            // ---- 0. First-Run Setup Endpoints ----
+            if (pathname === '/api/setup/status' && method === 'GET') {
+                const initialized = setupManager ? setupManager.isInitialized() : repo.countAdmins() > 0;
+                sendJson(res, 200, { initialized });
+                return;
+            }
+            if (pathname === '/api/setup/init' && method === 'POST') {
+                if (!setupManager || !setupManager.needsSetup()) {
+                    repo.writeAuditLog({
+                        action: 'setup.init',
+                        target: 'already_initialized',
+                        result: 'deny',
+                        meta: { ip: getClientIp(req) },
+                    });
+                    sendJson(res, 403, { error: '系统已完成初始化，初始化接口已永久关闭' });
+                    return;
+                }
+                const ip = getClientIp(req);
+                const gate = rateLimiter.check(ip, '__setup__');
+                if (!gate.allowed) {
+                    sendJson(res, 429, { error: `尝试次数过多，请 ${Math.ceil(gate.retryAfterSec / 60)} 分钟后再试` }, { 'Retry-After': String(gate.retryAfterSec) });
+                    return;
+                }
+                const body = await readJsonBody(req);
+                const setupCode = typeof body.setupCode === 'string' ? body.setupCode.trim() : '';
+                const username = typeof body.username === 'string' ? body.username.trim() : '';
+                const password = typeof body.password === 'string' ? body.password : '';
+                if (!setupManager.verifyCode(setupCode)) {
+                    rateLimiter.recordFailure(ip, '__setup__');
+                    repo.writeAuditLog({
+                        action: 'setup.init',
+                        target: username || 'unknown',
+                        result: 'deny',
+                        meta: { ip, reason: 'invalid_setup_code' },
+                    });
+                    sendJson(res, 403, { error: '初始化口令错误' });
+                    return;
+                }
+                if (!username || !/^[a-zA-Z0-9._@-]{2,64}$/.test(username)) {
+                    sendJson(res, 400, { error: '用户名格式无效（2-64 位字母、数字、._@-）' });
+                    return;
+                }
+                const weak = validatePasswordStrength(password);
+                if (weak) {
+                    sendJson(res, 400, { error: weak });
+                    return;
+                }
+                if (repo.getUserRowByUsername(username)) {
+                    sendJson(res, 409, { error: `用户名 "${username}" 已存在` });
+                    return;
+                }
+                const adminId = 'u_admin';
+                const workspacePath = resolveNewUserWorkspacePath(config, adminId);
+                const passwordHash = await hashPassword(password);
+                const user = repo.createUser({
+                    id: adminId,
+                    username,
+                    passwordHash,
+                    role: 'admin',
+                    workspacePath,
+                    dailyTokenLimit: 0,
+                    mustChangePassword: false,
+                });
+                // Immediately destroy the one-time setup code in memory
+                setupManager.complete();
+                rateLimiter.recordSuccess(ip, '__setup__');
+                const cookie = issueSessionCookieForUser(deps, req, user.id, ip);
+                repo.writeAuditLog({
+                    userId: user.id,
+                    action: 'setup.init',
+                    target: user.username,
+                    result: 'allow',
+                    meta: { ip },
+                });
+                sendJson(res, 201, {
+                    ok: true,
+                    user,
+                    uiFlags: buildUiFlags(user.role, config.sandboxEnabled),
+                }, { 'Set-Cookie': cookie });
+                return;
+            }
+            if (pathname === '/setup' && method === 'GET') {
+                const needsSetup = setupManager ? setupManager.needsSetup() : repo.countAdmins() === 0;
+                if (!needsSetup) {
+                    res.writeHead(302, { Location: '/auth/login', 'Cache-Control': 'no-store' });
+                    res.end();
+                    return;
+                }
+                sendHtml(res, 200, renderSetupPageHtml());
+                return;
+            }
             // ---- 1. Public Auth Endpoints ----
             if (pathname === '/auth/login' && method === 'GET') {
+                if (setupManager?.needsSetup()) {
+                    res.writeHead(302, { Location: '/setup', 'Cache-Control': 'no-store' });
+                    res.end();
+                    return;
+                }
                 const nextUrl = url.searchParams.get('next') ?? '/';
                 sendHtml(res, 200, renderLoginPageHtml({ next: nextUrl }));
                 return;
@@ -184,18 +319,7 @@ export function createHttpMiddleware(deps) {
                     return;
                 }
                 rateLimiter.recordSuccess(ip, username);
-                const rawToken = generateSessionToken();
-                const tokenHash = hashSessionToken(rawToken);
-                const ttlSec = config.sessionTtlHours * 3600;
-                repo.createAuthSession({
-                    tokenHash,
-                    userId: row.id,
-                    ipAddress: ip,
-                    userAgent: readHeader(req.headers, 'user-agent') ?? null,
-                    expiresAt: Date.now() + ttlSec * 1000,
-                });
-                const secure = shouldSetSecureCookie(config.cookieSecure, deps.protocol?.(), req.headers);
-                const cookie = buildSessionCookie(config.cookieName, rawToken, ttlSec, secure);
+                const cookie = issueSessionCookieForUser(deps, req, row.id, ip);
                 repo.writeAuditLog({
                     userId: row.id,
                     action: 'auth.login',
@@ -215,7 +339,7 @@ export function createHttpMiddleware(deps) {
                 return;
             }
             if (pathname === '/auth/logout' && method === 'POST') {
-                const auth = authenticateRequestUser(req, repo, config.cookieName);
+                const auth = authenticateRequestUser(req, repo, config.cookieName, sessionKey);
                 if (auth) {
                     repo.deleteAuthSession(auth.tokenHash);
                     await registry.revokeToken(auth.tokenHash);
@@ -231,7 +355,7 @@ export function createHttpMiddleware(deps) {
                 return;
             }
             if (pathname === '/auth/me' && method === 'GET') {
-                const auth = authenticateRequestUser(req, repo, config.cookieName);
+                const auth = authenticateRequestUser(req, repo, config.cookieName, sessionKey);
                 if (!auth) {
                     sendJson(res, 401, { error: '未登录' });
                     return;
@@ -247,7 +371,7 @@ export function createHttpMiddleware(deps) {
                 return;
             }
             if (pathname === '/auth/password' && method === 'POST') {
-                const auth = authenticateRequestUser(req, repo, config.cookieName);
+                const auth = authenticateRequestUser(req, repo, config.cookieName, sessionKey);
                 if (!auth) {
                     sendJson(res, 401, { error: '未登录' });
                     return;
@@ -281,10 +405,18 @@ export function createHttpMiddleware(deps) {
                 await next();
                 return;
             }
-            const auth = authenticateRequestUser(req, repo, config.cookieName);
+            const auth = authenticateRequestUser(req, repo, config.cookieName, sessionKey);
             if (!auth) {
                 if (isApiOrWsPath(pathname) || req.headers.accept?.includes('application/json')) {
                     sendJson(res, 401, { error: 'Unauthorized: authentication required' });
+                    return;
+                }
+                if (setupManager?.needsSetup()) {
+                    res.writeHead(302, {
+                        Location: '/setup',
+                        'Cache-Control': 'no-store',
+                    });
+                    res.end();
                     return;
                 }
                 const nextEncoded = encodeURIComponent(pathname + url.search);
@@ -353,7 +485,7 @@ export function createHttpMiddleware(deps) {
                     return;
                 }
                 const data = await readBodyBuffer(req, config.maxUploadBytes);
-                const dest = resolveSafeUploadPath(auth.user.workspacePath, filename);
+                const dest = resolveSafeUploadPath(config, auth.user.id, auth.user.workspacePath, filename);
                 fs.writeFileSync(dest, data, { mode: 0o600 });
                 repo.writeAuditLog({
                     userId: auth.user.id,
@@ -371,7 +503,7 @@ export function createHttpMiddleware(deps) {
                     sendJson(res, 400, { error: '缺少 filename 参数' });
                     return;
                 }
-                const target = resolveSafeUploadPath(auth.user.workspacePath, filename);
+                const target = resolveSafeUploadPath(config, auth.user.id, auth.user.workspacePath, filename);
                 if (!fs.existsSync(target)) {
                     sendJson(res, 404, { error: '文件不存在' });
                     return;
@@ -444,8 +576,8 @@ async function handleAdminApi(deps, adminUserId, method, pathname, url, req, res
             throw new HttpError(409, `用户名 "${username}" 已存在`);
         }
         const passwordHash = await hashPassword(password);
-        const provisionalId = `u_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-        const workspacePath = path.join(config.workspacesDir, provisionalId);
+        const provisionalId = generateNewUserId();
+        const workspacePath = resolveNewUserWorkspacePath(config, provisionalId);
         const user = repo.createUser({
             id: provisionalId,
             username,
@@ -567,17 +699,37 @@ async function handleAdminApi(deps, adminUserId, method, pathname, url, req, res
             return;
         }
         if (subAction === 'reset-sandbox' && method === 'POST') {
-            if (!sandboxManager) {
-                throw new HttpError(400, '容器沙箱未启用');
-            }
             const body = await readJsonBody(req);
-            await sandboxManager.destroy(targetUserId, Boolean(body.wipeWorkspace));
+            const wipeWorkspace = Boolean(body.wipeWorkspace);
+            if (sandboxManager) {
+                await sandboxManager.destroy(targetUserId, wipeWorkspace);
+            }
+            else {
+                const dirs = resolveUserSandboxDirs({
+                    usersDir: config.usersDir,
+                    workspacesDir: config.workspacesDir,
+                    explicitWorkspacesDir: config.explicitWorkspacesDir,
+                }, targetUserId);
+                if (fs.existsSync(dirs.tmpDir)) {
+                    fs.rmSync(dirs.tmpDir, { recursive: true, force: true });
+                }
+                if (fs.existsSync(dirs.venvDir)) {
+                    fs.rmSync(dirs.venvDir, { recursive: true, force: true });
+                }
+                if (wipeWorkspace && fs.existsSync(dirs.workspaceDir)) {
+                    fs.rmSync(dirs.workspaceDir, { recursive: true, force: true });
+                }
+                ensureUserDirectories(config.usersDir, targetUserId);
+            }
             repo.writeAuditLog({
                 userId: adminUserId,
                 action: 'admin.sandbox.reset',
                 target: targetUserId,
                 result: 'allow',
-                meta: { wipeWorkspace: Boolean(body.wipeWorkspace) },
+                meta: {
+                    wipeWorkspace,
+                    provider: sandboxManager ? config.sandboxRuntime : (deps.sandboxResolver?.getCachedName() ?? config.sandboxProvider),
+                },
             });
             sendJson(res, 200, { ok: true });
             return;
@@ -626,8 +778,9 @@ async function handleAdminApi(deps, adminUserId, method, pathname, url, req, res
         if (subAction === 'default-grants' && method === 'POST') {
             const body = await readJsonBody(req);
             const presetKey = (body.preset ?? 'minimal');
-            const presetPlugins = PLUGIN_GRANT_PRESETS[presetKey];
-            if (presetPlugins) {
+            if (presetKey === 'minimal' || presetKey === 'sandbox-dev' || presetKey === 'sandbox-full') {
+                const catalog = deps.listInstalledPlugins ? await deps.listInstalledPlugins().catch(() => []) : [];
+                const presetPlugins = resolvePresetPluginIds(presetKey, catalog);
                 repo.replacePluginGrants(targetUserId, presetPlugins.map((pluginId) => ({ pluginId, allowedTools: '*' })));
             }
             else {

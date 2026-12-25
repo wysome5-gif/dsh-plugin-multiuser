@@ -2,7 +2,10 @@ import type { MultiuserRepository } from '../db/repository.js';
 import type { DshAgentLike, DshToolEntry } from '../types/dsh-ambient.js';
 /**
  * Tools unconditionally stripped from regular users regardless of plugin grants.
- * Protects host plugin management, scheduling, and global settings.
+ * Protects host plugin management, shared MCP configuration, scheduling, and global settings.
+ *
+ * Security boundary: regular members MUST NOT install third-party plugins or mutate shared
+ * host MCP configs, because those execute outside the per-user subprocess sandbox.
  */
 export declare const MANDATORY_DENY_TOOLS: ReadonlySet<string>;
 /**

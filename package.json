@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-multiuser",
   "version": "0.1.0",
-  "description": "DeepSeek Harness 多用户认证、RBAC 权限管控与 Per-User 容器沙箱隔离插件 (Host + Client)",
+  "description": "DeepSeek Harness 多用户认证、RBAC 权限管控与 Linux 原生轻量沙箱隔离插件 (Bubblewrap / Landlock / 可选容器)",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -12,11 +12,15 @@
     "rbac",
     "authentication",
     "sandbox",
+    "bubblewrap",
+    "bwrap",
+    "landlock",
     "podman",
     "docker"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.5.0",
+    "dsh": ">=0.3.0-alpha.1"
   },
   "main": "./dist/host/index.js",
   "types": "./dist/host/index.d.ts",
@@ -56,7 +60,8 @@
     "compatibility": {
       "dsh": ">=0.3.0-alpha.1",
       "dshReleases": {
-        "0.3.0-rc.4": "compatible"
+        "0.3.0-rc.4": "compatible",
+        "0.3.0-rc.5": "compatible"
       }
     }
   },

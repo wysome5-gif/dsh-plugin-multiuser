@@ -96,11 +96,12 @@ export function authenticateRequestUser(
   request: DshTrustRequest,
   repo: MultiuserRepository,
   cookieName: string,
+  sessionKey?: string,
 ): { tokenHash: string; user: PublicUser } | undefined {
   const cookieHeader = readHeader(request.headers, 'cookie');
   const rawToken = parseCookie(cookieHeader, cookieName);
   if (!rawToken || rawToken.length < 16) return undefined;
-  const tokenHash = hashSessionToken(rawToken);
+  const tokenHash = hashSessionToken(rawToken, sessionKey);
   const found = repo.getActiveSessionWithUser(tokenHash);
   if (!found) return undefined;
   return { tokenHash, user: found.user };
@@ -115,11 +116,12 @@ export function createMultiuserAuthProvider(options: {
   connection: DshConnectionService;
   registry: ActiveSessionRegistry;
   cookieName: string;
+  sessionKey?: string;
 }): DshAuthenticationProvider {
-  const { repo, connection, registry, cookieName } = options;
+  const { repo, connection, registry, cookieName, sessionKey } = options;
   return {
     authenticate(request: DshTrustRequest): DshPeerScope | undefined {
-      const auth = authenticateRequestUser(request, repo, cookieName);
+      const auth = authenticateRequestUser(request, repo, cookieName, sessionKey);
       if (!auth) return undefined;
 
       const existing = registry.getByTokenHash(auth.tokenHash);

@@ -68,12 +68,12 @@ export function buildPrincipalForUser(user) {
  * Resolve the authenticated user directly from request cookies against SQLite.
  * Returns undefined if missing, expired, invalid, or user disabled.
  */
-export function authenticateRequestUser(request, repo, cookieName) {
+export function authenticateRequestUser(request, repo, cookieName, sessionKey) {
     const cookieHeader = readHeader(request.headers, 'cookie');
     const rawToken = parseCookie(cookieHeader, cookieName);
     if (!rawToken || rawToken.length < 16)
         return undefined;
-    const tokenHash = hashSessionToken(rawToken);
+    const tokenHash = hashSessionToken(rawToken, sessionKey);
     const found = repo.getActiveSessionWithUser(tokenHash);
     if (!found)
         return undefined;
@@ -84,10 +84,10 @@ export function authenticateRequestUser(request, repo, cookieName) {
  * and the live `ActiveSessionRegistry`.
  */
 export function createMultiuserAuthProvider(options) {
-    const { repo, connection, registry, cookieName } = options;
+    const { repo, connection, registry, cookieName, sessionKey } = options;
     return {
         authenticate(request) {
-            const auth = authenticateRequestUser(request, repo, cookieName);
+            const auth = authenticateRequestUser(request, repo, cookieName, sessionKey);
             if (!auth)
                 return undefined;
             const existing = registry.getByTokenHash(auth.tokenHash);

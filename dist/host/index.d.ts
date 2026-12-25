@@ -7,7 +7,9 @@ export declare const inject: string[];
 /** Re-export core building blocks for programmatic testing and integration. */
 export { resolveConfig } from './config.js';
 export { MultiuserRepository } from './db/repository.js';
-export { hashPassword, verifyPassword, validatePasswordStrength } from './auth/password.js';
+export { hashPassword, verifyPassword, validatePasswordStrength, hashSessionToken, } from './auth/password.js';
+export { FirstRunSetupManager } from './auth/setup.js';
+export { USER_ID_REGEX, validateUserId, ensureSessionKey, ensureUserDirectories, resolveSafeUserPath, } from './storage/paths.js';
 export { LoginRateLimiter } from './auth/rate-limit.js';
 export { ActiveSessionRegistry } from './auth/session-registry.js';
 export { createMultiuserAuthProvider, parseCookie, buildSessionCookie } from './auth/provider.js';
@@ -18,8 +20,18 @@ export { applyAgentGuard, evaluateToolPermission, clampSandboxModeForUser, DEFAU
 export { QuotaGuard } from './guard/quota-guard.js';
 export { UserSandboxManager, buildHardenedContainerArgs, containerNameForUser } from './sandbox/manager.js';
 export { ContainerExecHostProvider } from './sandbox/exec-host.js';
-export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
-export { classifyPluginRisk, isHardBlockedPlugin, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
+export { BwrapSandboxProvider, buildBwrapArgs, resolveBwrapCwd, BWRAP_WORKSPACE_MOUNT, BWRAP_VENV_MOUNT, } from './sandbox/bwrap-provider.js';
+export { LandlockSandboxProvider, buildLandlockArgs, buildLandlockEnv, resolveLandlockLauncher, } from './sandbox/landlock-provider.js';
+export { DockerSandboxProvider } from './sandbox/docker-provider.js';
+export { UnsafeLocalSandboxProvider } from './sandbox/unsafe-local-provider.js';
+export { SandboxProviderResolver, resolveSandboxProvider } from './sandbox/resolver.js';
+export { SandboxUnavailableError, buildFailClosedMessage, filterExtraEnv, resolveUserSandboxDirs, SENSITIVE_ENV_KEY_RE, } from './sandbox/provider.js';
+export { detectPrlimit, buildPrlimitArgs, wrapWithPrlimit, spawnWithLimits, DEFAULT_RESOURCE_LIMITS, } from './sandbox/process-runner.js';
+export { ensureUserPythonVenv, commandNeedsPythonVenv, normalizeVenvShebangs, } from './sandbox/venv.js';
+export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, translatePathForSandbox, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
+export { classifyPluginRisk, isHardBlockedPlugin, normalizePluginId, resolvePresetPluginIds, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
+export { BUILTIN_PLUGIN_CATALOG, lookupBuiltinPluginMeta, } from './guard/builtin-plugin-catalog.js';
+export { resolveLocalizedText, humanizePluginId, stripIncludePrefix, } from '../shared/localize.js';
 export { UserWorkspaceService, defaultCloudWorkspaceTitle } from './guard/workspace-service.js';
 /**
  * Main DSH Host Plugin entry point.

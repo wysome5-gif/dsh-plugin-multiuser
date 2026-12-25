@@ -4,7 +4,13 @@ import type { QuotaGuard } from './quota-guard.js';
 import type { UserWorkspaceService } from './workspace-service.js';
 /** Safe read-only metadata actions allowed even inside otherwise restricted namespaces. */
 export declare const ALLOWED_METADATA_ACTIONS: ReadonlySet<string>;
-/** Namespaces completely forbidden for regular (`dsh-user`) peers (except ALLOWED_METADATA_ACTIONS). */
+/**
+ * Namespaces completely forbidden for regular (`dsh-user`) peers (except ALLOWED_METADATA_ACTIONS).
+ *
+ * Security boundary: regular members are strictly prohibited from installing third-party
+ * plugins or modifying shared host MCP configurations, because host-loaded plugins and
+ * shared MCP servers execute outside the per-user subprocess sandbox (`bwrap` / `landlock`).
+ */
 export declare const BLOCKED_NAMESPACES_FOR_USER: readonly string[];
 /** Specific RPC actions forbidden for regular users even inside otherwise allowed namespaces. */
 export declare const BLOCKED_ACTIONS_FOR_USER: ReadonlySet<string>;

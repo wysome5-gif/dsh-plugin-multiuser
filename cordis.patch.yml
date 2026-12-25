@@ -14,13 +14,16 @@
         sessionTtlHours: 168
         cookieSecure: auto
         failClosed: true
-        # 默认由环境变量 DSH_SANDBOX_ENABLED / DSH_SANDBOX_RUNTIME / DSH_SANDBOX_IMAGE /
-        # DSH_SANDBOX_IDLE_TIMEOUT_MIN / DSH_SANDBOX_NETWORK_MODE 控制，也可在此显式覆盖：
-        # sandboxEnabled: false
-        # sandboxRuntime: podman
-        # sandboxImage: dsh-user-sandbox:latest
-        # sandboxIdleTimeoutMin: 30
-        # sandboxNetworkMode: none
+        # 默认由环境变量 DSH_SANDBOX_ENABLED / DSH_SANDBOX_PROVIDER (auto: bwrap -> landlock -> fail-closed)
+        # / DSH_SANDBOX_ALLOW_NETWORK / DSH_SANDBOX_TIMEOUT_MS / DSH_SANDBOX_MEMORY_LIMIT_MB 控制，
+        # 也可在此显式覆盖：
+        # sandboxEnabled: true
+        # sandboxProvider: auto
+        # sandboxAllowNetwork: false
+        # sandboxTimeoutMs: 30000
+        # sandboxMaxOutputBytes: 524288
+        # allowUnsafeLocalExec: false
+        # （旧版容器沙箱仅在 sandboxProvider 显式设为 docker/podman 时启用）
         rateLimitWindowMs: 300000
         rateLimitMaxAttempts: 5
         rateLimitLockMs: 900000

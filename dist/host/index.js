@@ -1,20 +1,25 @@
 import path from 'node:path';
+import { resolveLocalizedText } from '../shared/localize.js';
 import { buildUiFlags } from '../shared/types.js';
 import { hashPassword } from './auth/password.js';
 import { authenticateRequestUser, createMultiuserAuthProvider } from './auth/provider.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import { createHttpMiddleware } from './auth/routes.js';
 import { ActiveSessionRegistry } from './auth/session-registry.js';
+import { FirstRunSetupManager } from './auth/setup.js';
 import { resolveConfig } from './config.js';
 import { MultiuserRepository } from './db/repository.js';
+import { ensureSessionKey, ensureUserDirectories } from './storage/paths.js';
 import { applyAgentGuard } from './guard/agent-guard.js';
-import { classifyPluginRisk } from './guard/plugin-risk.js';
+import { classifyPluginRisk, normalizePluginId } from './guard/plugin-risk.js';
 import { QuotaGuard } from './guard/quota-guard.js';
 import { createMultiuserRemoteAccessPolicy } from './guard/rbac-policy.js';
 import { normalizeEndpoint } from './guard/rpc-guard.js';
 import { UserWorkspaceService, } from './guard/workspace-service.js';
+import { DockerSandboxProvider } from './sandbox/docker-provider.js';
 import { ContainerExecHostProvider } from './sandbox/exec-host.js';
 import { UserSandboxManager } from './sandbox/manager.js';
+import { SandboxProviderResolver } from './sandbox/resolver.js';
 import { createSandboxToolGuards } from './sandbox/tool-interceptor.js';
 /** Stable DSH plugin name. */
 export const name = 'dsh-plugin-multiuser';
@@ -23,7 +28,9 @@ export const inject = ['connection', 'connection.authentication'];
 /** Re-export core building blocks for programmatic testing and integration. */
 export { resolveConfig } from './config.js';
 export { MultiuserRepository } from './db/repository.js';
-export { hashPassword, verifyPassword, validatePasswordStrength } from './auth/password.js';
+export { hashPassword, verifyPassword, validatePasswordStrength, hashSessionToken, } from './auth/password.js';
+export { FirstRunSetupManager } from './auth/setup.js';
+export { USER_ID_REGEX, validateUserId, ensureSessionKey, ensureUserDirectories, resolveSafeUserPath, } from './storage/paths.js';
 export { LoginRateLimiter } from './auth/rate-limit.js';
 export { ActiveSessionRegistry } from './auth/session-registry.js';
 export { createMultiuserAuthProvider, parseCookie, buildSessionCookie } from './auth/provider.js';
@@ -34,29 +41,42 @@ export { applyAgentGuard, evaluateToolPermission, clampSandboxModeForUser, DEFAU
 export { QuotaGuard } from './guard/quota-guard.js';
 export { UserSandboxManager, buildHardenedContainerArgs, containerNameForUser } from './sandbox/manager.js';
 export { ContainerExecHostProvider } from './sandbox/exec-host.js';
-export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
-export { classifyPluginRisk, isHardBlockedPlugin, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
+export { BwrapSandboxProvider, buildBwrapArgs, resolveBwrapCwd, BWRAP_WORKSPACE_MOUNT, BWRAP_VENV_MOUNT, } from './sandbox/bwrap-provider.js';
+export { LandlockSandboxProvider, buildLandlockArgs, buildLandlockEnv, resolveLandlockLauncher, } from './sandbox/landlock-provider.js';
+export { DockerSandboxProvider } from './sandbox/docker-provider.js';
+export { UnsafeLocalSandboxProvider } from './sandbox/unsafe-local-provider.js';
+export { SandboxProviderResolver, resolveSandboxProvider } from './sandbox/resolver.js';
+export { SandboxUnavailableError, buildFailClosedMessage, filterExtraEnv, resolveUserSandboxDirs, SENSITIVE_ENV_KEY_RE, } from './sandbox/provider.js';
+export { detectPrlimit, buildPrlimitArgs, wrapWithPrlimit, spawnWithLimits, DEFAULT_RESOURCE_LIMITS, } from './sandbox/process-runner.js';
+export { ensureUserPythonVenv, commandNeedsPythonVenv, normalizeVenvShebangs, } from './sandbox/venv.js';
+export { createSandboxToolGuards, executeToolInSandbox, translatePathToContainer, translatePathForSandbox, SANDBOX_ROUTED_TOOLS, } from './sandbox/tool-interceptor.js';
+export { classifyPluginRisk, isHardBlockedPlugin, normalizePluginId, resolvePresetPluginIds, HARD_BLOCKED_PLUGINS, PLUGIN_GRANT_PRESETS, } from './guard/plugin-risk.js';
+export { BUILTIN_PLUGIN_CATALOG, lookupBuiltinPluginMeta, } from './guard/builtin-plugin-catalog.js';
+export { resolveLocalizedText, humanizePluginId, stripIncludePrefix, } from '../shared/localize.js';
 export { UserWorkspaceService, defaultCloudWorkspaceTitle } from './guard/workspace-service.js';
 /**
- * Bootstrap the initial super-admin account if the users table is empty.
+ * Bootstrap the initial super-admin account if no admin exists and explicit env vars are set.
+ * Otherwise FirstRunSetupManager handles zero-config setup via one-time `setupCode`.
  */
 async function ensureBootstrapAdmin(repo, config, logger) {
-    if (repo.countUsers() > 0)
+    if (repo.countAdmins() > 0)
         return;
     const initUser = config.initAdminUser?.trim();
     const initPass = config.initAdminPass;
     if (!initUser || !initPass) {
-        logger.warn('[multiuser] users table is empty and DSH_INIT_ADMIN_USER / DSH_INIT_ADMIN_PASS are not set. No user can log in until configured.');
         return;
     }
     const adminId = 'u_admin';
+    const workspacePath = config.explicitWorkspacesDir
+        ? path.join(config.workspacesDir, adminId)
+        : ensureUserDirectories(config.usersDir, adminId).workspaceDir;
     const passwordHash = await hashPassword(initPass);
     repo.createUser({
         id: adminId,
         username: initUser,
         passwordHash,
         role: 'admin',
-        workspacePath: path.join(config.workspacesDir, adminId),
+        workspacePath,
         dailyTokenLimit: 0,
         mustChangePassword: true,
     });
@@ -96,6 +116,8 @@ function buildSnapshotForPeer(peer, repo, sandboxEnabled) {
  */
 export async function apply(ctx, rawConfig = {}) {
     const config = resolveConfig(rawConfig);
+    const sessionKeyInfo = ensureSessionKey(config.dataDir, config.sessionKey);
+    ctx.logger.info(`[multiuser] Session key loaded (source=${sessionKeyInfo.source}, path=${sessionKeyInfo.path}).`);
     const repo = new MultiuserRepository(config.dbPath);
     const rateLimiter = new LoginRateLimiter({
         windowMs: config.rateLimitWindowMs,
@@ -115,7 +137,9 @@ export async function apply(ctx, rawConfig = {}) {
             ra.invalidate();
         }
     };
-    const sandboxManager = config.sandboxEnabled
+    const useLegacyContainer = config.sandboxEnabled &&
+        (config.sandboxProvider === 'docker' || config.sandboxProvider === 'podman');
+    const sandboxManager = useLegacyContainer
         ? new UserSandboxManager({
             config,
             onAudit: (entry) => repo.writeAuditLog(entry),
@@ -124,8 +148,30 @@ export async function apply(ctx, rawConfig = {}) {
     const execHostProvider = sandboxManager
         ? new ContainerExecHostProvider(config, sandboxManager)
         : undefined;
+    const dockerProvider = sandboxManager
+        ? new DockerSandboxProvider(config, sandboxManager)
+        : undefined;
+    const sandboxResolver = config.sandboxEnabled
+        ? SandboxProviderResolver.fromConfig(config, {
+            dockerProvider,
+            logger: ctx.logger,
+        })
+        : undefined;
     sandboxManager?.startIdleReaper();
+    if (sandboxResolver) {
+        const probed = await sandboxResolver.tryResolve();
+        if (probed.provider) {
+            ctx.logger.info(`[multiuser] Sandbox provider resolved: ${probed.provider.name}`);
+        }
+        else {
+            ctx.logger.warn(`[multiuser] ${probed.error?.message ?? 'No sandbox provider available (Fail-Closed).'}`);
+        }
+    }
     await ensureBootstrapAdmin(repo, config, ctx.logger);
+    const setupManager = new FirstRunSetupManager(repo);
+    if (setupManager.needsSetup()) {
+        setupManager.printStartupBanner(ctx.logger);
+    }
     // Periodic housekeeping: prune expired DB sessions & rate-limit buckets every 10 min
     const cleanupTimer = setInterval(() => {
         repo.pruneExpiredSessions();
@@ -159,6 +205,7 @@ export async function apply(ctx, rawConfig = {}) {
         connection,
         registry,
         cookieName: config.cookieName,
+        sessionKey: sessionKeyInfo.key,
     });
     const disposeAuth = authService.register(provider);
     ctx.effect(() => () => { void disposeAuth(); }, 'dsh-plugin-multiuser: auth provider');
@@ -270,7 +317,10 @@ export async function apply(ctx, rawConfig = {}) {
             repo,
             rateLimiter,
             registry,
+            sessionKey: sessionKeyInfo.key,
+            setupManager,
             sandboxManager,
+            sandboxResolver,
             workspaceService,
             protocol: () => webServer.protocol,
             onGrantsChanged: invalidateUserAccess,
@@ -280,19 +330,116 @@ export async function apply(ctx, rawConfig = {}) {
                     if (!inv?.list)
                         return [];
                     const snapshot = await inv.list();
-                    const entries = Array.isArray(snapshot) ? snapshot : Array.isArray(snapshot?.entries) ? snapshot.entries : [];
-                    return entries
-                        .map((p) => {
-                        const id = String(('entryId' in p && p.entryId) || ('id' in p && p.id) || p.moduleName || 'unknown');
-                        const moduleName = 'moduleName' in p && typeof p.moduleName === 'string' ? p.moduleName : undefined;
-                        const enabled = 'enabled' in p && typeof p.enabled === 'boolean' ? p.enabled : undefined;
-                        const displayName = String(p.meta?.title || ('name' in p && p.name) || moduleName || id);
-                        const description = p.meta?.description || ('description' in p && p.description) || moduleName || undefined;
-                        return classifyPluginRisk({ id, name: displayName, moduleName, description, enabled }, config.dangerousPlugins);
-                    })
-                        .sort((a, b) => {
-                        const catOrder = { base: 0, sandbox: 1, extension: 2, dangerous: 3, 'system-internal': 4 };
-                        return catOrder[a.category] - catOrder[b.category] || a.name.localeCompare(b.name);
+                    const entries = Array.isArray(snapshot)
+                        ? snapshot
+                        : Array.isArray(snapshot?.entries)
+                            ? snapshot.entries
+                            : [];
+                    const agentPresets = !Array.isArray(snapshot) && Array.isArray(snapshot?.agentPresets)
+                        ? snapshot.agentPresets
+                        : [];
+                    // Best-effort runtime tool extraction (keyed by pluginId/source if exposed)
+                    const toolsByPlugin = new Map();
+                    try {
+                        const toolsSvc = ctx.get('tools');
+                        if (typeof toolsSvc?.list === 'function') {
+                            const list = toolsSvc.list();
+                            if (Array.isArray(list)) {
+                                for (const t of list) {
+                                    const tName = typeof t?.name === 'string' ? t.name.trim() : '';
+                                    const owner = typeof t?.pluginId === 'string'
+                                        ? t.pluginId.trim()
+                                        : typeof t?.source === 'string'
+                                            ? t.source.trim()
+                                            : '';
+                                    if (!tName || !owner)
+                                        continue;
+                                    const normOwner = normalizePluginId(owner);
+                                    let set = toolsByPlugin.get(normOwner);
+                                    if (!set) {
+                                        set = new Set();
+                                        toolsByPlugin.set(normOwner, set);
+                                    }
+                                    set.add(tName);
+                                }
+                            }
+                        }
+                    }
+                    catch {
+                        // Optional best-effort inspection
+                    }
+                    const seenIds = new Set();
+                    const seenNormBusiness = new Set();
+                    const results = [];
+                    const pushClassified = (raw, fromPreset) => {
+                        const rawId = String((typeof raw.entryId === 'string' && raw.entryId.trim()) ||
+                            (typeof raw.id === 'string' && raw.id.trim()) ||
+                            raw.moduleName ||
+                            '').trim();
+                        if (!rawId)
+                            return;
+                        const normId = normalizePluginId(rawId);
+                        if (seenIds.has(rawId))
+                            return;
+                        if (fromPreset && seenNormBusiness.has(normId))
+                            return;
+                        const moduleName = typeof raw.moduleName === 'string' ? raw.moduleName : undefined;
+                        const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : raw.enabled === 'conditional' ? true : undefined;
+                        const rawTitle = raw.meta?.title ?? raw.meta?.name ?? raw.name;
+                        const rawDesc = raw.meta?.description ?? raw.description;
+                        const runtimeTools = toolsByPlugin.get(normId) ?? toolsByPlugin.get(rawId);
+                        const classified = classifyPluginRisk({
+                            id: rawId,
+                            title: resolveLocalizedText(rawTitle, ''),
+                            name: resolveLocalizedText(raw.name, ''),
+                            moduleName,
+                            description: resolveLocalizedText(rawDesc, ''),
+                            enabled,
+                            tools: runtimeTools ? [...runtimeTools] : undefined,
+                        }, config.dangerousPlugins);
+                        seenIds.add(rawId);
+                        if (classified.layer === 'business' || classified.layer === 'admin_only') {
+                            seenNormBusiness.add(normId);
+                        }
+                        results.push(classified);
+                    };
+                    for (const entry of entries) {
+                        pushClassified(entry, false);
+                    }
+                    // Merge model-facing tool entries from agent presets (default preset first)
+                    const sortedPresets = [...agentPresets].sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+                    for (const preset of sortedPresets) {
+                        if (!Array.isArray(preset.rows))
+                            continue;
+                        for (const row of preset.rows) {
+                            if (!row.entryId)
+                                continue;
+                            pushClassified(row, true);
+                        }
+                    }
+                    const layerOrder = {
+                        business: 0,
+                        admin_only: 1,
+                        system_core: 2,
+                    };
+                    const groupOrder = {
+                        basic_chat: 0,
+                        sandbox_exec: 1,
+                        network_web: 2,
+                        third_party_mcp: 3,
+                        unclassified: 4,
+                    };
+                    return results.sort((a, b) => {
+                        const ld = layerOrder[a.layer] - layerOrder[b.layer];
+                        if (ld !== 0)
+                            return ld;
+                        if (a.layer === 'business' && b.layer === 'business') {
+                            const ga = a.group ? groupOrder[a.group] : 99;
+                            const gb = b.group ? groupOrder[b.group] : 99;
+                            if (ga !== gb)
+                                return ga - gb;
+                        }
+                        return a.name.localeCompare(b.name);
                     });
                 }
                 catch (err) {
@@ -342,7 +489,7 @@ export async function apply(ctx, rawConfig = {}) {
         webCtx.effect(() => offReq, 'dsh-plugin-multiuser: webserver request gate');
         hookChecks.webRequestGate = true;
         const offUpgrade = webCtx.on('webserver/upgrade', async (req, socket, _head, peer, next) => {
-            const auth = authenticateRequestUser(req, repo, config.cookieName);
+            const auth = authenticateRequestUser(req, repo, config.cookieName, sessionKeyInfo.key);
             if (!auth) {
                 socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
                 socket.destroy();
@@ -416,10 +563,11 @@ export async function apply(ctx, rawConfig = {}) {
     hookChecks.agentGuard = true;
     // ---- 6.5 Real Tool Execution Sandbox Interceptor (`tools/pre-execute` + `tools/execute`) ----
     // Guarantees regular users' bash / read / write / edit / glob / grep calls NEVER run on host:
-    // they are short-circuited BEFORE the host tool body and executed inside `dsh-sbx-<userId>`.
+    // they are short-circuited BEFORE the host tool body and executed inside the resolved SandboxProvider.
     const toolGuards = createSandboxToolGuards({
         repo,
         config,
+        sandboxResolver,
         execHostProvider,
         resolveOwnerByCwd: (cwd) => workspaceService.findUserIdByCwd(cwd),
     });
@@ -436,7 +584,10 @@ export async function apply(ctx, rawConfig = {}) {
             throw new Error(`[multiuser] FAIL-CLOSED startup self-check failed for hooks: ${failed.join(', ')}`);
         }
     }
-    ctx.logger.info(`[multiuser] Initialized (sandbox=${config.sandboxEnabled ? config.sandboxRuntime : 'disabled-phase1'}, failClosed=${config.failClosed}, db=${config.dbPath})`);
+    const activeSandboxLabel = !config.sandboxEnabled
+        ? 'disabled-phase1'
+        : (sandboxResolver?.getCachedName() ?? `${config.sandboxProvider}:unavailable(fail-closed)`);
+    ctx.logger.info(`[multiuser] Initialized (sandbox=${activeSandboxLabel}, failClosed=${config.failClosed}, db=${config.dbPath})`);
 }
 export default { name, inject, apply };
 //# sourceMappingURL=index.js.map

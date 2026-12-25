@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { validateUserId } from '../storage/paths.js';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_CANDIDATES = [
     path.join(MODULE_DIR, 'schema.sql'),
@@ -46,10 +47,7 @@ function parseAllowedTools(raw) {
 }
 /** Validate userId format so it is always safe for container names and workspace directory names. */
 export function sanitizeUserId(userId) {
-    if (!/^[a-zA-Z0-9_-]{3,64}$/.test(userId)) {
-        throw new Error(`multiuser: invalid userId format "${userId}"`);
-    }
-    return userId;
+    return validateUserId(userId);
 }
 export function formatUtcDate(nowMs = Date.now()) {
     return new Date(nowMs).toISOString().slice(0, 10);
@@ -88,6 +86,10 @@ export class MultiuserRepository {
     // ---- Users ----
     countUsers() {
         const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM users').get();
+        return Number(row.cnt);
+    }
+    countAdmins() {
+        const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get();
         return Number(row.cnt);
     }
     createUser(input) {

@@ -7,6 +7,7 @@ import path from 'node:path';
 
 const PKG_NAME = 'dsh-plugin-multiuser';
 const INPUT_FILES = [
+  'dist/shared/localize.js',
   'dist/client/login/password-modal.js',
   'dist/client/admin/panel.js',
   'dist/client/index.js',

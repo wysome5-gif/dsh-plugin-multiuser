@@ -13,6 +13,7 @@ import type {
   UserRole,
   UserStatus,
 } from '../../shared/types.js';
+import { validateUserId } from '../storage/paths.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCHEMA_CANDIDATES = [
@@ -81,10 +82,7 @@ function parseAllowedTools(raw: string): '*' | string[] {
 
 /** Validate userId format so it is always safe for container names and workspace directory names. */
 export function sanitizeUserId(userId: string): string {
-  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(userId)) {
-    throw new Error(`multiuser: invalid userId format "${userId}"`);
-  }
-  return userId;
+  return validateUserId(userId);
 }
 
 export function formatUtcDate(nowMs: number = Date.now()): string {
@@ -127,6 +125,11 @@ export class MultiuserRepository {
 
   countUsers(): number {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  countAdmins(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get() as { cnt: number };
     return Number(row.cnt);
   }
 

@@ -1,6 +1,10 @@
+import { stripIncludePrefix } from '../../shared/localize.js';
 /**
  * Tools unconditionally stripped from regular users regardless of plugin grants.
- * Protects host plugin management, scheduling, and global settings.
+ * Protects host plugin management, shared MCP configuration, scheduling, and global settings.
+ *
+ * Security boundary: regular members MUST NOT install third-party plugins or mutate shared
+ * host MCP configs, because those execute outside the per-user subprocess sandbox.
  */
 export const MANDATORY_DENY_TOOLS = new Set([
     'plugin_manager',
@@ -9,6 +13,10 @@ export const MANDATORY_DENY_TOOLS = new Set([
     'plugin_uninstall',
     'dsh_plugin_manager',
     'dsh_config_write',
+    'mcp_install',
+    'mcp_config_write',
+    'mcp_server_add',
+    'mcp_server_remove',
     'settings_mutate',
     'schedule_host',
     'system_cron',
@@ -93,8 +101,9 @@ export function evaluateToolPermission(tool, userId, repo, sandboxEnabled) {
         // Unknown origin tool: fail closed!
         return { allowed: false, reason: 'unknown-plugin-origin' };
     }
+    const normPluginId = stripIncludePrefix(pluginId);
     for (const grant of grants) {
-        if (grant.pluginId !== pluginId)
+        if (stripIncludePrefix(grant.pluginId) !== normPluginId)
             continue;
         if (grant.allowedTools === '*')
             return { allowed: true };

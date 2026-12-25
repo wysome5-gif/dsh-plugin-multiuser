@@ -14,7 +14,7 @@ export declare function buildPrincipalForUser(user: PublicUser): DshPrincipal;
  * Resolve the authenticated user directly from request cookies against SQLite.
  * Returns undefined if missing, expired, invalid, or user disabled.
  */
-export declare function authenticateRequestUser(request: DshTrustRequest, repo: MultiuserRepository, cookieName: string): {
+export declare function authenticateRequestUser(request: DshTrustRequest, repo: MultiuserRepository, cookieName: string, sessionKey?: string): {
     tokenHash: string;
     user: PublicUser;
 } | undefined;
@@ -27,4 +27,5 @@ export declare function createMultiuserAuthProvider(options: {
     connection: DshConnectionService;
     registry: ActiveSessionRegistry;
     cookieName: string;
+    sessionKey?: string;
 }): DshAuthenticationProvider;

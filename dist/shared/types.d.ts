@@ -5,6 +5,8 @@ export type UserRole = 'admin' | 'user';
 export type UserStatus = 'active' | 'disabled';
 export type AuditResult = 'allow' | 'deny' | 'error';
 export type SandboxRuntime = 'podman' | 'docker';
+export type SandboxProviderName = 'bwrap' | 'landlock' | 'docker' | 'podman' | 'unsafe-local';
+export type SandboxProviderPreference = 'auto' | SandboxProviderName;
 export type SandboxNetworkMode = 'none' | 'restricted-proxy';
 export type CookieSecureMode = 'auto' | 'true' | 'false';
 /** Non-owner DSH principal attached to authenticated regular users. */
@@ -25,6 +27,13 @@ export interface PublicUser {
     readonly mustChangePassword: boolean;
     readonly createdAt: number;
     readonly updatedAt: number;
+}
+export interface UserDirectories {
+    readonly userRoot: string;
+    readonly workspaceDir: string;
+    readonly uploadsDir: string;
+    readonly venvDir: string;
+    readonly tmpDir: string;
 }
 export interface ModelGrant {
     readonly id: number;
@@ -75,17 +84,24 @@ export interface MultiuserSnapshot {
     readonly dailyTokenLimit: number;
     readonly uiFlags: MultiuserUiFlags;
 }
-export type PluginCategory = 'base' | 'sandbox' | 'extension' | 'dangerous' | 'system-internal';
-export type PluginRiskLevel = 'safe' | 'sandbox' | 'http' | 'dangerous-local' | 'blocked';
+/** 3-layer plugin authorization architecture. */
+export type PluginLayer = 'system_core' | 'admin_only' | 'business';
+/** Business capability groups for regular-user plugin authorization. */
+export type BusinessPluginGroup = 'basic_chat' | 'sandbox_exec' | 'network_web' | 'third_party_mcp' | 'unclassified';
+/** Honest 4-tier plugin risk rating (unknown plugins MUST be `unverified`, never `safe`). */
+export type PluginRiskLevel = 'safe' | 'network' | 'unverified' | 'forbidden';
 export interface InstalledPluginInfo {
     readonly id: string;
     readonly name: string;
     readonly moduleName?: string;
-    readonly description?: string;
+    readonly description: string;
     readonly enabled?: boolean;
-    readonly category: PluginCategory;
+    readonly layer: PluginLayer;
+    readonly group?: BusinessPluginGroup;
     readonly riskLevel: PluginRiskLevel;
     readonly riskReason?: string;
+    readonly capabilities: readonly string[];
+    readonly tools: readonly string[];
     /** Whether admins are permitted to grant this plugin to regular users. */
     readonly grantable: boolean;
     /** Whether this plugin is part of the recommended base set for regular users. */
@@ -97,7 +113,11 @@ export interface CatalogModelInfo {
     readonly displayName?: string;
 }
 export interface MultiuserPluginConfig {
-    /** Path to SQLite database file (default: env DSH_AUTH_DB_PATH or $DSH_HOME/multiuser/auth.db). */
+    /** Unified plugin data root directory (default: env DSH_MULTIUSER_DATA_DIR or $DSH_HOME/multiuser). */
+    dataDir?: string;
+    /** Optional explicit session signing/HMAC key override (default: env DSH_SESSION_KEY or <dataDir>/secrets/session.key). */
+    sessionKey?: string;
+    /** Path to SQLite database file (default: env DSH_AUTH_DB_PATH or <dataDir>/db/auth.db). */
     dbPath?: string;
     /** Root directory containing per-user workspace mounts. */
     workspacesDir?: string;
@@ -119,9 +139,27 @@ export interface MultiuserPluginConfig {
     rateLimitMaxAttempts?: number;
     /** Account/IP lock duration after exceeding max attempts (ms). */
     rateLimitLockMs?: number;
-    /** Enable per-user container sandbox (Phase 2). When false, Phase 1 disables bash/fs for regular users. */
+    /** Enable per-user sandbox execution. When false, disables bash/fs for regular users. */
     sandboxEnabled?: boolean;
-    /** Container runtime binary: podman (recommended rootless) or docker. */
+    /** Sandbox provider preference: 'auto' (bwrap -> landlock -> fail-closed), or explicit provider. */
+    sandboxProvider?: SandboxProviderPreference;
+    /** Dev-only opt-in to allow bare host execution when no sandbox is available (ALLOW_UNSAFE_LOCAL_EXEC). */
+    allowUnsafeLocalExec?: boolean;
+    /** Allow network access inside sandbox by default (false = isolated via --unshare-net). */
+    sandboxAllowNetwork?: boolean;
+    /** Hard memory limit in bytes for prlimit wrapper (default 1 GiB). */
+    sandboxMemoryLimitBytes?: number;
+    /** Max process count limit for prlimit wrapper (default 64). */
+    sandboxMaxProcs?: number;
+    /** Hard CPU time limit in seconds for prlimit wrapper (default 30s). */
+    sandboxCpuLimitSec?: number;
+    /** Hard wall-clock command timeout in ms (default 30_000ms). */
+    sandboxTimeoutMs?: number;
+    /** Max stdout/stderr bytes captured per stream before truncation (default 512 KiB). */
+    sandboxMaxOutputBytes?: number;
+    /** Optional explicit path to a landlock-run launcher binary. */
+    landlockLauncherPath?: string;
+    /** Legacy container runtime binary (used only when sandboxProvider is 'docker' or 'podman'). */
     sandboxRuntime?: SandboxRuntime;
     /** Container image for per-user sandboxes. */
     sandboxImage?: string;
@@ -141,6 +179,12 @@ export interface MultiuserPluginConfig {
     publicPaths?: string[];
 }
 export interface ResolvedMultiuserConfig {
+    readonly dataDir: string;
+    readonly secretsDir: string;
+    readonly sessionKeyPath: string;
+    readonly sessionKey?: string;
+    readonly usersDir: string;
+    readonly explicitWorkspacesDir: boolean;
     readonly dbPath: string;
     readonly workspacesDir: string;
     readonly initAdminUser?: string;
@@ -153,6 +197,15 @@ export interface ResolvedMultiuserConfig {
     readonly rateLimitMaxAttempts: number;
     readonly rateLimitLockMs: number;
     readonly sandboxEnabled: boolean;
+    readonly sandboxProvider: SandboxProviderPreference;
+    readonly allowUnsafeLocalExec: boolean;
+    readonly sandboxAllowNetwork: boolean;
+    readonly sandboxMemoryLimitBytes: number;
+    readonly sandboxMaxProcs: number;
+    readonly sandboxCpuLimitSec: number;
+    readonly sandboxTimeoutMs: number;
+    readonly sandboxMaxOutputBytes: number;
+    readonly landlockLauncherPath?: string;
     readonly sandboxRuntime: SandboxRuntime;
     readonly sandboxImage: string;
     readonly sandboxIdleTimeoutMin: number;
